@@ -13,7 +13,7 @@ Built for Claude Code. Works with any topic.
 | Skill | Command | What it does |
 |-------|---------|-------------|
 | `kb-init` | `/kb-init "topic"` | Scaffold a new KB (folders, CLAUDE.md, scripts, git init) |
-| `kb-ingest` | `/kb-ingest url` | Fetch URLs into `raw/` (tweets via ScrapeCreators, X Articles via X API v2, web via HTTPS/agent-browser/Grok) |
+| `kb-ingest` | `/kb-ingest url` | Fetch URLs into `raw/` (X posts and their replies via X API v2 with ScrapeCreators fallback, web via HTTPS/agent-browser/Grok). `--refetch` overwrites a source already fetched |
 | `kb-compile` | `/kb-compile` | Build wiki from raw sources. Supervised mode for <=5 sources, cross-pollinates across 5-15 pages per source |
 | `kb-query` | `/kb-query "question"` | Answer questions from the wiki with citations. `--report` for long-form |
 | `kb-lint` | `/kb-lint` | Full health check: structural + semantic (contradictions, staleness, gaps). Generates `wiki/lint-report-YYYY-MM-DD.md` |
@@ -82,7 +82,7 @@ raw_source_list.txt    /kb-ingest     raw/*.md        /kb-compile      wiki/*.md
 2. `agent-browser --headed` (Cloudflare-protected sites)
 3. xAI Grok (last resort, uses X search)
 
-X/Twitter URLs use ScrapeCreators API for tweets. For X Articles (long-form posts where the tweet text is URL-only), ingestion prefers X API v2's `article.plain_text` field — authoritative, no hallucination — and falls back to xAI Grok only when the X API is unavailable. See the [`x-api`](skills/x-api/SKILL.md) skill for the full API reference.
+X/Twitter URLs (posts, long posts and Articles) go to X API v2 first — authoritative full text plus images — then ScrapeCreators, then xAI Grok. Grok output is a model reconstruction, so it is saved with `verified: false`. On the X API path the replies below the post are saved too (X API search on `conversation_id`; full-archive search for posts older than a week; `--no-replies` skips them). See the [`x-api`](skills/x-api/SKILL.md) skill for the full API reference.
 
 **Compile** follows the Karpathy methodology:
 - Each source touches 5-15 wiki pages (cross-pollination)
@@ -120,14 +120,14 @@ your-kb/
 
 The ingest script uses these APIs (all optional, but ingest degrades gracefully through the fallback chain):
 
-- **SCRAPECREATORS_API_KEY** — For fetching tweets ([scrapecreators.com](https://scrapecreators.com))
-- **X_BEARER_TOKEN** — For X Articles via X API v2 (`article.plain_text`). Preferred over Grok fallback. Get one from [developer.x.com](https://developer.x.com). Posting also requires `X_CONSUMER_KEY`, `X_CONSUMER_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET`.
-- **XAI_API_KEY** — Last-resort fallback for X Articles and Cloudflare-blocked web pages ([x.ai](https://x.ai))
+- **SCRAPECREATORS_API_KEY** — Fallback for X posts when the X API fails ([scrapecreators.com](https://scrapecreators.com))
+- **X_BEARER_TOKEN** — First choice for every X post, via X API v2. Get one from [developer.x.com](https://developer.x.com). Posting also requires `X_CONSUMER_KEY`, `X_CONSUMER_SECRET`, `X_ACCESS_TOKEN`, `X_ACCESS_TOKEN_SECRET`.
+- **XAI_API_KEY** — A Grok key, not an X API key. Last-resort fallback for X posts and Cloudflare-blocked web pages ([x.ai](https://x.ai))
 
-Add keys to `.env` in your KB project root. Alternatively, if X tokens live in a shared file outside the project, point at it with the `KB_ENV_FILE` env var — the ingest script will load only `X_*` variables from that file (other secrets are ignored):
+Add keys to `.env` in your KB project root. Alternatively, if X tokens live in a shared file outside the project, point at it with the `KB_ENV_FILE` env var — the ingest script will load only `X_BEARER_TOKEN`, `XAI_API_KEY` and `SCRAPECREATORS_API_KEY` from that file (other secrets are ignored; `KB_ENV_FILE` can also be set in `.env`):
 
 ```bash
-KB_ENV_FILE="$HOME/secrets/api.txt" npm run ingest
+KB_ENV_FILE="$HOME/secrets/x-api.env" npm run ingest
 ```
 
 ## Requirements

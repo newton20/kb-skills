@@ -29,6 +29,7 @@ argument-hint: "[topic name, e.g. 'agentic trading']"
 
 3. **Create .env template:**
    ```
+   X_BEARER_TOKEN=<your-x-api-bearer-here>
    SCRAPECREATORS_API_KEY=<your-key-here>
    XAI_API_KEY=<your-key-here>
    ```
