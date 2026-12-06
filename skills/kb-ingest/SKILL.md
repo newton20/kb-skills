@@ -17,7 +17,7 @@ Check that these exist:
   - `X_BEARER_TOKEN` — X API v2, the first choice for every X post. Set it in `.env`, or set `KB_ENV_FILE=<path>` in `.env` to a file that holds it. Prefer a dedicated X credentials file over a file that mixes many services' secrets.
   - `SCRAPECREATORS_API_KEY` — fallback for X posts when the X API fails.
   - `XAI_API_KEY` — last resort (Grok). **This is not an X API key:** `XAI_API_KEY` authenticates to `api.x.ai` (the Grok model) and cannot read posts from `api.x.com`. If X posts are going to Grok, the missing key is `X_BEARER_TOKEN`.
-- `scripts/ingest.js` — must include PDF handling (`arxivPdfToHtmlUrl`, `fetchViaPdftotext`, `fetch_method: arxiv_html_alt`), KB_ENV_FILE whitespace tolerance, X-API-first ingestion (`fetchViaXApi`, `saveXApiPost`, `downloadPostImages`), reply fetching (`fetchXReplies`) and the `--refetch` flag. If the local `scripts/ingest.js` predates these features, re-run `/kb-init` to refresh or copy the updated file from this repo.
+- `scripts/ingest.js` — must include PDF handling (`arxivPdfToHtmlUrl`, `fetchViaPdftotext`, `fetch_method: arxiv_html_alt`), KB_ENV_FILE whitespace tolerance, X-API-first ingestion (`fetchViaXApi`, `saveXApiPost`, `downloadPostImages`), reply fetching (`fetchXReplies`), the `--refetch` flag and `--from-json` (`ingestFromJson`). If the local `scripts/ingest.js` predates these features, re-run `/kb-init` to refresh or copy the updated file from this repo.
 - `raw/` directory
 - For PDF sources: `pdftotext` on PATH (poppler-utils / xpdf). Git-for-Windows bundles it at `C:\Program Files\Git\mingw64\bin\pdftotext.exe`. macOS: `brew install poppler`. Ubuntu: `apt install poppler-utils`.
 
@@ -36,6 +36,7 @@ Where `<input>` is the user's URL or file path from the arguments. Pass X URLs a
 Options:
 - `--refetch` — fetch again and overwrite a source that is already in the manifest (pass the URL exactly as the manifest has it). The new file starts at `status: raw`, so `/kb-compile` reads it again. For X posts a re-fetch uses the X API only; for web pages it skips the Grok fallback. If the fetch fails, the existing file and its manifest entry are kept.
 - `--no-replies` — X posts: do not fetch the replies.
+- `--from-json <file-or-folder>` — build X post files from X API responses that someone else fetched and saved, so this KB's X token is not needed. Use it when a contributor with their own X access sends saved responses. The file format is documented above `ingestFromJson` in `scripts/ingest.js`. Each file holds the URL, who saved it (`saved_by`), when (`saved_at`), the unmodified `GET /2/tweets/<id>` body and, optionally, the unmodified search pages for the replies. The same parsing code runs as for a live fetch. The output records `saved_by`, `saved_at` and `saved_response`, and a copy of the responses goes to `raw/json/`, so the file can be rebuilt and compared. Files that are not plain X API responses are rejected: wrong post ID, missing fields, created times that disagree with the post ID, media off `pbs.twimg.com`. Run with `--dry-run` first to check files without writing anything. Validation cannot prove a response is genuine, so test a new contributor on posts already fetched through the X API and compare the text.
 
 ## X Posts
 

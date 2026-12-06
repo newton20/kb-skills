@@ -82,7 +82,7 @@ raw_source_list.txt    /kb-ingest     raw/*.md        /kb-compile      wiki/*.md
 2. `agent-browser --headed` (Cloudflare-protected sites)
 3. xAI Grok (last resort, uses X search)
 
-X/Twitter URLs (posts, long posts and Articles) go to X API v2 first — authoritative full text plus images — then ScrapeCreators, then xAI Grok. Grok output is a model reconstruction, so it is saved with `verified: false`. On the X API path the replies below the post are saved too (X API search on `conversation_id`; full-archive search for posts older than a week; `--no-replies` skips them). See the [`x-api`](skills/x-api/SKILL.md) skill for the full API reference.
+X/Twitter URLs (posts, long posts and Articles) go to X API v2 first — authoritative full text plus images — then ScrapeCreators, then xAI Grok. Grok output is a model reconstruction, so it is saved with `verified: false`. On the X API path the replies below the post are saved too (X API search on `conversation_id`; full-archive search for posts older than a week; `--no-replies` skips them). `--from-json` builds the same files from X API responses a contributor saved with their own X access, recording who saved them and keeping a copy in `raw/json/`. See the [`x-api`](skills/x-api/SKILL.md) skill for the full API reference.
 
 **Compile** follows the Karpathy methodology:
 - Each source touches 5-15 wiki pages (cross-pollination)
