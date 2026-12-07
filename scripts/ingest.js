@@ -522,10 +522,12 @@ function parseXApiPost(data, url, tweetId) {
 
 // ── X API v2 replies (conversation search) ───────────────────
 
-// Each search page holds up to 100 posts. The cap applies to the author's
+// Each search page holds up to 100 posts, and X bills each post returned, so
+// one page per group caps the replies at 100. The cap applies to the author's
 // replies and to everyone else's separately, so a busy thread cannot crowd
-// out the author's own follow-ups.
-const X_REPLY_MAX_PAGES = 5;
+// out the author's own follow-ups. Search returns the newest posts first, so
+// when the cap cuts a group off, its oldest replies are the ones missing.
+const X_REPLY_MAX_PAGES = 1;
 // Recent search covers the last 7 days; older posts need full-archive search,
 // which allows 1 request per second.
 const X_RECENT_SEARCH_MAX_AGE_MS = 6.5 * 24 * 3600 * 1000;
@@ -634,7 +636,7 @@ async function saveXApiPost(url, post, tweetId, manifest, opts = {}) {
     try {
       post.replies = await fetchXReplies(post, tweetId);
       console.log(`    ↳ ${post.replies.items.length} replies (X API ${post.replies.endpoint} search)` +
-        (post.replies.truncated ? ' — stopped at the page cap, so some are missing' : ''));
+        (post.replies.truncated ? ' — stopped at the cap, so the oldest are missing' : ''));
     } catch (err) {
       // Replies are optional: the post itself is still saved.
       post.repliesError = err.message.split('\n')[0].slice(0, 200);
@@ -763,8 +765,18 @@ function validateSavedResponse(bundle) {
 // The manifest key already used for this post, if any: the same post is often
 // listed under URLs that differ only in their query string.
 function manifestKeyForTweet(manifest, url, tweetId) {
-  if (manifest[url]) return url;
-  return Object.keys(manifest).find(k => extractTweetId(k) === tweetId && manifest[k].status === 'fetched') || url;
+  if (manifest[url]?.status === 'fetched') return url;
+  return Object.keys(manifest).find(k => manifest[k].status === 'fetched' &&
+    classifyUrl(k).type === 'x_tweet' && extractTweetId(k) === tweetId) || url;
+}
+
+// The manifest key to use for a URL. An X post already fetched under another
+// URL keeps that entry, so it is skipped (or, with --refetch, updated in
+// place) instead of being fetched again under a second key.
+function manifestKeyForUrl(manifest, url) {
+  if (classifyUrl(url).type !== 'x_tweet') return url;
+  const tweetId = extractTweetId(url);
+  return tweetId ? manifestKeyForTweet(manifest, url, tweetId) : url;
 }
 
 // Returns 'fetched', 'skipped' or 'dry-run'; throws if the file is unusable.
@@ -940,7 +952,7 @@ function repliesMarkdown(post) {
     : `${r.items.length} replies (${direct} direct) fetched ${r.fetchedOn} through X API ${search} search`;
   if (typeof r.replyCount === 'number') md += `; X's reply count for the post was ${r.replyCount}`;
   md += r.truncated
-    ? `. Stopped at the ${X_REPLY_MAX_PAGES * 100}-post cap per group, so some replies are missing.`
+    ? `. Stopped at the ${X_REPLY_MAX_PAGES * 100}-post cap per group, so the oldest replies are missing.`
     : '.';
   md += ` Search can miss replies, for example from protected accounts.` +
         ` Replies by other accounts are their own claims and have not been verified.\n`;
@@ -1500,8 +1512,9 @@ async function main() {
   let fetched = 0, skipped = 0, failed = 0;
 
   for (let i = 0; i < urls.length; i++) {
-    const url = urls[i];
-    console.log(`[${i + 1}/${urls.length}] ${url}`);
+    console.log(`[${i + 1}/${urls.length}] ${urls[i]}`);
+    const url = manifestKeyForUrl(manifest, urls[i]);
+    if (url !== urls[i]) console.log(`  Same post as ${url}`);
     const previous = manifest[url];
     await ingestUrl(url, manifest, opts);
     const current = manifest[url];

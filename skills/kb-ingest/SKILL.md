@@ -31,7 +31,7 @@ Run the ingest script:
 node scripts/ingest.js <input>
 ```
 
-Where `<input>` is the user's URL or file path from the arguments. Pass X URLs as `https://x.com/<handle>/status/<id>?s=20`: the manifest is keyed by URL, and share tokens (`a=`, `t=`) identify the sharer and should not be stored or sent to third parties.
+Where `<input>` is the user's URL or file path from the arguments. Pass X URLs as `https://x.com/<handle>/status/<id>?s=20`: the manifest is keyed by URL, and share tokens (`a=`, `t=`) identify the sharer and should not be stored or sent to third parties. An X post already fetched under another URL (for example with or without `?s=20`) is matched by its post ID and skipped; with `--refetch` its existing entry is updated.
 
 Options:
 - `--refetch` — fetch again and overwrite a source that is already in the manifest (pass the URL exactly as the manifest has it). The new file starts at `status: raw`, so `/kb-compile` reads it again. For X posts a re-fetch uses the X API only; for web pages it skips the Grok fallback. If the fetch fails, the existing file and its manifest entry are kept.
@@ -48,8 +48,8 @@ Sources are tried in this order, and the saved file records which one was used i
 
 **Replies.** When the X API path succeeds, the script also saves the replies below the post in a `## Replies` section, oldest first, with the author's own replies listed apart from everyone else's. Frontmatter `replies_fetched` gives the count. The replies come from X API search on `conversation_id`:
 - Posts under about a week old use recent search. Older posts use full-archive search, which the X app's access level must include.
-- At most 500 replies per group (the author's, everyone else's); the section says when the cap cut replies off. Search can also miss replies, for example from protected accounts.
-- Each search page counts against the X app's read allowance. Use `--no-replies` for bulk ingests that do not need them.
+- At most 100 replies per group (the author's, everyone else's). Search returns the newest replies first, so when the cap cuts a group off, the oldest replies are the ones missing; the section says when that happened. Search can also miss replies, for example from protected accounts.
+- X bills every post the search returns, so replies are most of an ingest's cost: up to 200 extra reads per post. Use `--no-replies` for bulk ingests that do not need them.
 - If the search fails, the post is still saved and the section says why the replies are missing.
 - Replies from other accounts are claims by those accounts. They are not checked.
 
