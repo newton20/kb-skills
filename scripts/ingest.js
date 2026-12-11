@@ -522,12 +522,15 @@ function parseXApiPost(data, url, tweetId) {
 
 // ── X API v2 replies (conversation search) ───────────────────
 
-// Each search page holds up to 100 posts, and X bills each post returned, so
-// one page per group caps the replies at 100. The cap applies to the author's
-// replies and to everyone else's separately, so a busy thread cannot crowd
-// out the author's own follow-ups. Search returns the newest posts first, so
-// when the cap cuts a group off, its oldest replies are the ones missing.
-const X_REPLY_MAX_PAGES = 1;
+// Replies kept per group. X bills each post a search returns. The cap applies
+// to the author's replies and to everyone else's separately, so a busy thread
+// cannot crowd out the author's own follow-ups. Search returns the newest
+// posts first, so when the cap cuts a group off, its oldest replies are the
+// ones missing. The cap counts posts, not pages: full-archive search can
+// return a page with fewer posts than asked for and still give a next_token.
+const X_REPLY_CAP = 100;
+// Stops paging through near-empty full-archive pages forever.
+const X_REPLY_MAX_PAGES = 10;
 // Recent search covers the last 7 days; older posts need full-archive search,
 // which allows 1 request per second.
 const X_RECENT_SEARCH_MAX_AGE_MS = 6.5 * 24 * 3600 * 1000;
@@ -536,9 +539,12 @@ let lastFullArchiveCallMs = 0;
 // Returns the raw response bodies, one per page.
 async function xSearchPages(endpoint, query, bearer, startTime) {
   const pages = [];
-  let nextToken = null;
+  let nextToken = null, count = 0;
   do {
-    const params = new URLSearchParams({ query, max_results: '100', ...X_SEARCH_FIELDS });
+    // Ask only for what the cap leaves; search takes 10 to 100 per page, so a
+    // group can end up to 9 posts over the cap.
+    const want = Math.max(10, Math.min(100, X_REPLY_CAP - count));
+    const params = new URLSearchParams({ query, max_results: String(want), ...X_SEARCH_FIELDS });
     if (nextToken) params.set('next_token', nextToken);
     // Full-archive search looks back only 30 days unless given a start time.
     if (startTime) params.set('start_time', startTime);
@@ -552,9 +558,10 @@ async function xSearchPages(endpoint, query, bearer, startTime) {
     });
     const data = JSON.parse(res.body);
     pages.push(data);
+    count += Array.isArray(data.data) ? data.data.length : 0;
     nextToken = data.meta?.next_token || null;
-  } while (nextToken && pages.length < X_REPLY_MAX_PAGES);
-  return { pages, truncated: Boolean(nextToken) };
+  } while (nextToken && count < X_REPLY_CAP && pages.length < X_REPLY_MAX_PAGES);
+  return { pages, truncated: Boolean(nextToken), capped: Boolean(nextToken) && count >= X_REPLY_CAP };
 }
 
 // From raw search pages, the replies below a post: everything in its
@@ -621,6 +628,7 @@ async function fetchXReplies(post, tweetId) {
     endpoint,
     items: replyItemsFromPages(post, tweetId, [...own.pages, ...others.pages]),
     truncated: own.truncated || others.truncated,
+    capped: own.capped || others.capped,
     replyCount: post.metrics?.reply_count,
     rootId: tweetId,
     fetchedOn: new Date().toISOString().slice(0, 10),
@@ -636,7 +644,8 @@ async function saveXApiPost(url, post, tweetId, manifest, opts = {}) {
     try {
       post.replies = await fetchXReplies(post, tweetId);
       console.log(`    ↳ ${post.replies.items.length} replies (X API ${post.replies.endpoint} search)` +
-        (post.replies.truncated ? ' — stopped at the cap, so the oldest are missing' : ''));
+        (post.replies.capped ? ' — stopped at the cap, so the oldest are missing'
+          : post.replies.truncated ? ' — search still had more pages, so some may be missing' : ''));
     } catch (err) {
       // Replies are optional: the post itself is still saved.
       post.repliesError = err.message.split('\n')[0].slice(0, 200);
@@ -951,9 +960,11 @@ function repliesMarkdown(post) {
     ? `${r.items.length} replies (${direct} direct) from X API search results saved by ${r.savedBy} on ${r.fetchedOn}`
     : `${r.items.length} replies (${direct} direct) fetched ${r.fetchedOn} through X API ${search} search`;
   if (typeof r.replyCount === 'number') md += `; X's reply count for the post was ${r.replyCount}`;
-  md += r.truncated
-    ? `. Stopped at the ${X_REPLY_MAX_PAGES * 100}-post cap per group, so the oldest replies are missing.`
-    : '.';
+  md += r.capped
+    ? `. Stopped at the ${X_REPLY_CAP}-post cap per group, so the oldest replies are missing.`
+    : r.truncated
+      ? `. Search still had more pages after ${X_REPLY_MAX_PAGES} requests per group, so some replies may be missing.`
+      : '.';
   md += ` Search can miss replies, for example from protected accounts.` +
         ` Replies by other accounts are their own claims and have not been verified.\n`;
   const group = (title, items) => {
