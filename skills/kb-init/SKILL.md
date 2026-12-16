@@ -29,11 +29,17 @@ argument-hint: "[topic name, e.g. 'agentic trading']"
 
 3. **Create .env template:**
    ```
-   X_BEARER_TOKEN=<your-x-api-bearer-here>
-   SCRAPECREATORS_API_KEY=<your-key-here>
-   XAI_API_KEY=<your-key-here>
+   # Uncomment a line when you have the key, or set KB_ENV_FILE to a file
+   # outside the repo that holds them. A key set here wins over KB_ENV_FILE.
+   # X_BEARER_TOKEN=
+   # SCRAPECREATORS_API_KEY=
+   # XAI_API_KEY=
+   # GITHUB_TOKEN=
+   # KB_ENV_FILE=
    ```
-   Tell the user: "Add your API keys to .env. Get ScrapeCreators key from scrapecreators.com. Get xAI key from x.ai."
+   Keep every line commented out until it holds a real value. A placeholder such as `X_BEARER_TOKEN=<your-key>` would hide the real key in `KB_ENV_FILE` (current `ingest.js` ignores `<...>` values, but older copies send them to the API and get HTTP 401).
+
+   Tell the user: "Add your API keys to .env, or point KB_ENV_FILE at a credentials file outside the repo. The X bearer token comes from developer.x.com, the ScrapeCreators key from scrapecreators.com and the xAI key from x.ai. GITHUB_TOKEN is optional and raises GitHub's rate limit for issues and PRs."
 
 4. **Create package.json:**
    ```json
