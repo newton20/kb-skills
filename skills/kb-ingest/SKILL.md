@@ -16,8 +16,9 @@ Check that these exist:
 - `.env` with the keys for the sources you ingest (check key *names* only, never print values):
   - `X_BEARER_TOKEN` — X API v2, the first choice for every X post. Set it in `.env`, or set `KB_ENV_FILE=<path>` in `.env` to a file that holds it. Prefer a dedicated X credentials file over a file that mixes many services' secrets.
   - `SCRAPECREATORS_API_KEY` — fallback for X posts when the X API fails.
+  - `GITHUB_TOKEN` (optional) — GitHub issues and pull requests. Without it the GitHub API allows 60 requests an hour per IP, which shared networks often use up. If the `gh` CLI is logged in, pass a token for the run instead of saving one: `GITHUB_TOKEN=$(gh auth token) node scripts/ingest.js <input>` (never print the token).
   - `XAI_API_KEY` — last resort (Grok). **This is not an X API key:** `XAI_API_KEY` authenticates to `api.x.ai` (the Grok model) and cannot read posts from `api.x.com`. If X posts are going to Grok, the missing key is `X_BEARER_TOKEN`.
-- `scripts/ingest.js` — must include PDF handling (`arxivPdfToHtmlUrl`, `fetchViaPdftotext`, `fetch_method: arxiv_html_alt`), KB_ENV_FILE whitespace tolerance, X-API-first ingestion (`fetchViaXApi`, `saveXApiPost`, `downloadPostImages`), reply fetching (`fetchXReplies`), the `--refetch` flag and `--from-json` (`ingestFromJson`). If the local `scripts/ingest.js` predates these features, re-run `/kb-init` to refresh or copy the updated file from this repo.
+- `scripts/ingest.js` — must include PDF handling (`arxivPdfToHtmlUrl`, `fetchViaPdftotext`, `fetch_method: arxiv_html_alt`), KB_ENV_FILE whitespace tolerance, X-API-first ingestion (`fetchViaXApi`, `saveXApiPost`, `downloadPostImages`), reply fetching (`fetchXReplies`), the `--refetch` flag, `--from-json` (`ingestFromJson`), Hacker News items (`fetchHnItem`), GitHub issues and pull requests (`fetchGitHubIssue`) and collision-safe file names (`webRawFilename`, `claimRawFilename`). If the local `scripts/ingest.js` predates these features, re-run `/kb-init` to refresh or copy the updated file from this repo.
 - `raw/` directory
 - For PDF sources: `pdftotext` on PATH (poppler-utils / xpdf). Git-for-Windows bundles it at `C:\Program Files\Git\mingw64\bin\pdftotext.exe`. macOS: `brew install poppler`. Ubuntu: `apt install poppler-utils`.
 
@@ -53,6 +54,18 @@ Sources are tried in this order, and the saved file records which one was used i
 - If the search fails, the post is still saved and the section says why the replies are missing.
 - Replies from other accounts are claims by those accounts. They are not checked.
 
+## Hacker News
+
+`news.ycombinator.com/item?id=<n>` URLs go to the Hacker News Algolia API (`hn.algolia.com/api/v1/items/<n>`), not the HTML page. The file `raw/news-ycombinator-com-item-<n>.md` holds the post (title, linked URL, points, any text) and the whole comment tree, with nesting shown as quote depth and a permalink on every comment. Frontmatter: `type: forum-thread`, `source_method: hn_algolia_api`, `comments_fetched`. A comment URL saves that comment and its replies, with a link to the thread. Comments are their authors' claims; attribute them by handle.
+
+## GitHub Issues and Pull Requests
+
+`github.com/<owner>/<repo>/issues/<n>` and `/pull/<n>` URLs go to the GitHub API, not the repo README. The file `raw/github-com-<owner>-<repo>-issue-<n>.md` (or `-pr-<n>.md`) holds the title, state (`open`, `closed` or `merged`), labels, the body and every conversation comment with its permalink (up to 1,000). Inline code-review comments on a pull request are not included. Frontmatter: `type: github-issue` or `github-pr`, `source_method: github_api`, `issue_state`, `comments_fetched`. Other GitHub URLs (a repo, `/tree/...`, `/blob/...`) still save the repo's README.
+
+## File Names
+
+Web pages and PDFs are saved as `<host>-<path>.md`, plus the query string when the URL has one, leaving out tracking parameters such as `utm_*`, `ref`, `s` and `t` (`example.com/blog?p=12` → `example-com-blog-12.md`). URLs without a query string keep the names they always had. If the file already holds a different source, the new file gets a short hash of its URL instead of overwriting it (the run prints `Note: raw/... holds another source`). A `--refetch` of the same URL overwrites its own file.
+
 ## Error Handling
 
 If the script reports errors:
@@ -62,6 +75,7 @@ If the script reports errors:
 - **`Replies not fetched: ...`**: The post was saved without replies. `HTTP 403` on an older post usually means the X app has no full-archive search; `HTTP 429` is the search rate limit. Re-fetch later with `--refetch` if the replies matter.
 - **API credit exhaustion** (ScrapeCreators `HTTP 402`): Tell user to check ScrapeCreators dashboard
 - **`Saved UNVERIFIED Grok reconstruction`**: Not a success yet. Fix the X API access and re-fetch with `--refetch`. If that is not possible, check the saved text against an independent copy before reporting it as ingested: `https://cdn.syndication.twimg.com/tweet-result?id=<id>&token=a` confirms author, date, media and the first ~170 characters.
+- **GitHub `HTTP 403` / `429` with "API rate limit exceeded"**: the unauthenticated limit (60 requests an hour per IP) is used up. Re-run with `GITHUB_TOKEN` set; see Prerequisites.
 - **Network timeout**: Suggest retry with the same URL
 - **`pdftotext not installed on PATH`**: poppler-utils / xpdf is missing. Git-for-Windows ships it at `C:\Program Files\Git\mingw64\bin\pdftotext.exe`; otherwise `brew install poppler` (macOS) or `apt install poppler-utils` (Linux).
 
