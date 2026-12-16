@@ -17,6 +17,16 @@
  */
 
 require('dotenv').config();
+
+// kb-init's .env template used to ship placeholders such as
+// `X_BEARER_TOKEN=<your-x-api-bearer-here>`. A placeholder is not a key: if
+// it stayed set, it would be sent to the API (HTTP 401) and would stop
+// KB_ENV_FILE below from supplying the real value, because that loader never
+// overrides a key that is already set. Treat `<...>` values as unset.
+for (const key of ['X_BEARER_TOKEN', 'XAI_API_KEY', 'SCRAPECREATORS_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN']) {
+  if (/^\s*<[^>]*>\s*$/.test(process.env[key] || '')) delete process.env[key];
+}
+
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
