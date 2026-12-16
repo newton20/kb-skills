@@ -13,7 +13,7 @@ Built for Claude Code. Works with any topic.
 | Skill | Command | What it does |
 |-------|---------|-------------|
 | `kb-init` | `/kb-init "topic"` | Scaffold a new KB (folders, CLAUDE.md, scripts, git init) |
-| `kb-ingest` | `/kb-ingest url` | Fetch URLs into `raw/` (X posts and their replies via X API v2 with ScrapeCreators fallback, web via HTTPS/agent-browser/Grok). `--refetch` overwrites a source already fetched |
+| `kb-ingest` | `/kb-ingest url` | Fetch URLs into `raw/` (X posts and their replies via X API v2 with ScrapeCreators fallback; Hacker News threads with full comment trees; GitHub issues and PRs with comments, or a repo README; PDFs; web via HTTPS/agent-browser/Grok). `--refetch` overwrites a source already fetched |
 | `kb-compile` | `/kb-compile` | Build wiki from raw sources. Supervised mode for <=5 sources, cross-pollinates across 5-15 pages per source |
 | `kb-query` | `/kb-query "question"` | Answer questions from the wiki with citations. `--report` for long-form |
 | `kb-lint` | `/kb-lint` | Full health check: structural + semantic (contradictions, staleness, gaps). Generates `wiki/lint-report-YYYY-MM-DD.md` |

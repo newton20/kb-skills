@@ -9,6 +9,11 @@
  *   node scripts/ingest.js --refetch <url>         # Fetch again and overwrite an
  *                                                  # already-fetched source
  *   node scripts/ingest.js --no-replies <url>      # X posts: skip the replies
+ *
+ * Sources: X posts (X API v2, then ScrapeCreators, then Grok), Hacker News
+ * items (Algolia API, with comments), GitHub issues and pull requests (GitHub
+ * API, with comments; set GITHUB_TOKEN to raise the rate limit), GitHub repos
+ * (README), PDFs (arxiv HTML or pdftotext) and other web pages.
  */
 
 require('dotenv').config();
@@ -81,6 +86,58 @@ function appendLog(message) {
 
 function slugify(text) {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+}
+
+// Query parameters that only record how someone reached a page. They are left
+// out of file names so a share link and a clean link map to the same file.
+const TRACKING_PARAM = /^(utm_[a-z_]+|ref|ref_src|ref_url|s|t|si|fbclid|gclid|mc_cid|mc_eid)$/i;
+
+// raw/ file name for a web page or PDF: host, path and, when there is one, the
+// query string. Pages that differ only in their query (news.ycombinator.com
+// /item?id=1 and ?id=2, a blog's ?p=123) used to get the same name, so each
+// fetch overwrote the previous one. URLs without a query keep their old name.
+function webRawFilename(url) {
+  const u = new URL(url);
+  const host = slugify(u.hostname.replace(/^www\./, ''));
+  const pathSlug = slugify(u.pathname) || 'index';
+  const query = [...u.searchParams]
+    .filter(([key]) => !TRACKING_PARAM.test(key))
+    .map(([, value]) => value)
+    .join(' ');
+  const querySlug = slugify(query).slice(0, 40).replace(/-$/, '');
+  return `${host}-${pathSlug}${querySlug ? `-${querySlug}` : ''}.md`;
+}
+
+// Never let one source overwrite another source's file. Two URLs can still
+// map to one name (slugs are cut at 60 characters), so when the file already
+// holds a different `source:`, add a short hash of the URL to the name. A
+// re-fetch of the same URL keeps its file.
+function claimRawFilename(filename, url) {
+  const filepath = path.join(RAW_DIR, filename);
+  if (!fs.existsSync(filepath)) return filename;
+  const head = fs.readFileSync(filepath, 'utf8').slice(0, 4000);
+  const existing = head.match(/^source: (.*)$/m);
+  if (existing && existing[1].trim() === url) return filename;
+  const hash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
+  const unique = filename.replace(/\.md$/, `-${hash}.md`);
+  console.log(`  Note: raw/${filename} holds another source; saving as raw/${unique}`);
+  return unique;
+}
+
+// Decode the HTML entities that APIs leave in text (Hacker News escapes `/`
+// and `'` as &#x2F; and &#x27;). One pass, so `&amp;lt;` becomes `&lt;`.
+function decodeHtmlEntities(text) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+    if (entity[0] === '#') {
+      const code = entity[1] === 'x' || entity[1] === 'X'
+        ? parseInt(entity.slice(2), 16)
+        : parseInt(entity.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    }
+    const value = named[entity.toLowerCase()];
+    return value === undefined ? match : value;
+  });
 }
 
 function httpRequest(url, options = {}) {
@@ -282,7 +339,12 @@ function classifyUrl(url) {
       return { type: 'x_tweet', url };
     }
     if (host === 'github.com' || host === 'www.github.com') {
+      if (extractGitHubIssue(url)) return { type: 'github_issue', url };
       return { type: 'github_repo', url };
+    }
+    if (host === 'news.ycombinator.com' && parsed.pathname === '/item' &&
+        /^\d+$/.test(parsed.searchParams.get('id') || '')) {
+      return { type: 'hn_item', url };
     }
     if (isPdfUrl(url)) {
       return { type: 'pdf_document', url };
@@ -911,6 +973,167 @@ async function fetchGitHubReadme(owner, repo) {
   throw new Error(`No README.md found on main or master branch for ${owner}/${repo}`);
 }
 
+// ── GitHub Issues and Pull Requests ──────────────────────────
+
+// github.com/<owner>/<repo>/issues/<n> or /pull/<n> (any trailing path, such
+// as /files or #issuecomment-..., still names the same issue or PR).
+function extractGitHubIssue(url) {
+  const m = new URL(url).pathname.match(/^\/([^\/]+)\/([^\/]+)\/(issues|pull)\/(\d+)(?:\/|$)/);
+  if (!m) return null;
+  return { owner: m[1], repo: m[2], kind: m[3] === 'pull' ? 'pr' : 'issue', number: m[4] };
+}
+
+// GitHub's API refuses requests without a User-Agent. A token is optional:
+// without one the API allows 60 requests an hour, enough for a few issues.
+function githubApiHeaders() {
+  const headers = {
+    'User-Agent': 'kb-ingest',
+    'Accept': 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+const GITHUB_COMMENT_PAGES = 10; // 100 comments per page
+
+// The issues endpoint serves pull requests too (the conversation, not the
+// inline code-review comments, which live under /pulls/<n>/comments).
+async function fetchGitHubIssue({ owner, repo, number }) {
+  const base = `https://api.github.com/repos/${owner}/${repo}/issues/${number}`;
+  const issue = JSON.parse((await httpRequest(base, { headers: githubApiHeaders() })).body);
+  const comments = [];
+  let truncated = false;
+  if (issue.comments > 0) {
+    for (let page = 1; page <= GITHUB_COMMENT_PAGES; page++) {
+      const res = await httpRequest(`${base}/comments?per_page=100&page=${page}`, { headers: githubApiHeaders() });
+      const batch = JSON.parse(res.body);
+      comments.push(...batch);
+      if (batch.length < 100) break;
+      if (page === GITHUB_COMMENT_PAGES) truncated = true;
+    }
+  }
+  return { issue, comments, truncated };
+}
+
+function githubIssueFilename({ owner, repo, kind, number }) {
+  return `${slugify(`github.com ${owner} ${repo}`)}-${kind}-${number}.md`;
+}
+
+function githubIssueToMarkdown(url, ref, { issue, comments, truncated }) {
+  const isPr = Boolean(issue.pull_request) || ref.kind === 'pr';
+  const label = isPr ? 'Pull request' : 'Issue';
+  const title = issue.title || `${ref.owner}/${ref.repo}#${ref.number}`;
+  const author = issue.user ? issue.user.login : 'ghost';
+  const opened = (issue.created_at || '').slice(0, 10);
+  const state = isPr && issue.pull_request && issue.pull_request.merged_at ? 'merged' : issue.state;
+  const today = new Date().toISOString().slice(0, 10);
+
+  let md = `---\ntitle: "${title.replace(/"/g, '\\"')}"\n`;
+  md += `source: ${url}\n`;
+  md += `author: ${author}\n`;
+  md += `date: ${opened || today}\n`;
+  md += `fetched: ${today}\n`;
+  md += `type: ${isPr ? 'github-pr' : 'github-issue'}\n`;
+  md += `status: raw\n`;
+  md += `source_method: github_api\n`;
+  md += `issue_state: ${state}\n`;
+  md += `comments_fetched: ${comments.length}\n`;
+  md += `---\n\n`;
+  md += `# ${title}\n\n`;
+  md += `${label} ${ref.owner}/${ref.repo}#${ref.number}, opened by @${author} on ${opened} (state: ${state}).`;
+  const labels = (issue.labels || []).map(l => (typeof l === 'string' ? l : l.name)).filter(Boolean);
+  if (labels.length) md += ` Labels: ${labels.join(', ')}.`;
+  md += `\n\n## ${label} body\n\n${issue.body || '_No description._'}\n`;
+  if (comments.length) {
+    md += `\n## Comments\n\nComments are their authors' own claims and have not been verified.\n`;
+    for (const c of comments) {
+      const who = c.user ? c.user.login : 'ghost';
+      md += `\n### @${who} (${(c.created_at || '').slice(0, 10)}) · ${c.html_url}\n\n${c.body || ''}\n`;
+    }
+    if (truncated) md += `\nStopped after ${GITHUB_COMMENT_PAGES * 100} comments; later comments are missing.\n`;
+  }
+  if (isPr) md += `\nInline code-review comments are not included.\n`;
+  return md;
+}
+
+// ── Hacker News ──────────────────────────────────────────────
+
+const HN_MAX_QUOTE_DEPTH = 6; // deeper replies stay at the deepest quote level
+
+async function fetchHnItem(id) {
+  const res = await httpRequest(`https://hn.algolia.com/api/v1/items/${id}`);
+  return JSON.parse(res.body);
+}
+
+// HN comment HTML to plain markdown: paragraphs, links as bare URLs, code
+// blocks, italics.
+function hnText(html) {
+  return decodeHtmlEntities((html || '')
+    .replace(/<p>/g, '\n\n')
+    .replace(/<a [^>]*href="([^"]+)"[^>]*>[\s\S]*?<\/a>/g, '$1')
+    .replace(/<pre><code>([\s\S]*?)<\/code><\/pre>/g, (_, code) => `\n\`\`\`\n${code}\n\`\`\`\n`)
+    .replace(/<i>([\s\S]*?)<\/i>/g, '_$1_')
+    .replace(/<[^>]+>/g, ''))
+    .trim();
+}
+
+// Renders the comment tree depth-first, nesting shown as quote depth, each
+// comment with its permalink. Deleted comments (no author) are skipped but
+// their replies are kept.
+function hnCommentLines(node, depth, lines) {
+  if (!node.author) {
+    (node.children || []).forEach(child => hnCommentLines(child, depth, lines));
+    return;
+  }
+  const q = '> '.repeat(Math.min(depth, HN_MAX_QUOTE_DEPTH));
+  lines.push(`${q}**${node.author}** (${(node.created_at || '').slice(0, 10)}, https://news.ycombinator.com/item?id=${node.id}):`);
+  hnText(node.text).split('\n').forEach(line => lines.push(q + line));
+  lines.push('');
+  (node.children || []).forEach(child => hnCommentLines(child, depth + 1, lines));
+}
+
+function countHnComments(node) {
+  return (node.children || []).reduce((n, child) => n + (child.author ? 1 : 0) + countHnComments(child), 0);
+}
+
+function hnToMarkdown(url, item) {
+  const today = new Date().toISOString().slice(0, 10);
+  const posted = (item.created_at || '').slice(0, 10);
+  const isComment = item.type === 'comment';
+  const title = item.title || (isComment ? `Hacker News comment by ${item.author}` : `Hacker News item ${item.id}`);
+  const count = countHnComments(item);
+
+  let md = `---\ntitle: "${decodeHtmlEntities(title).replace(/"/g, '\\"')}"\n`;
+  md += `source: ${url}\n`;
+  md += `author: ${item.author || 'unknown'}\n`;
+  md += `date: ${posted || today}\n`;
+  md += `fetched: ${today}\n`;
+  md += `type: forum-thread\n`;
+  md += `status: raw\n`;
+  md += `source_method: hn_algolia_api\n`;
+  if (typeof item.points === 'number') md += `points: ${item.points}\n`;
+  if (item.url) md += `linked_url: ${item.url}\n`;
+  md += `comments_fetched: ${count}\n`;
+  md += `---\n\n`;
+  md += `# ${decodeHtmlEntities(title)}\n\n`;
+  md += isComment
+    ? `Hacker News comment by ${item.author} on ${posted}, in the thread https://news.ycombinator.com/item?id=${item.story_id}.`
+    : `Hacker News ${item.type || 'item'} posted by ${item.author} on ${posted}` +
+      `${typeof item.points === 'number' ? ` (${item.points} points)` : ''}.`;
+  if (item.url) md += ` Linked URL: ${item.url}`;
+  md += `\n`;
+  if (item.text) md += `\n## ${isComment ? 'Comment' : 'Post text'}\n\n${hnText(item.text)}\n`;
+  if (count) {
+    const lines = [];
+    (item.children || []).forEach(child => hnCommentLines(child, 0, lines));
+    md += `\n## Comments\n\n${count} comments. Comments are their authors' own claims and have not been verified. ` +
+          `Nesting is shown as quote depth.\n\n${lines.join('\n')}\n`;
+  }
+  return { md, count };
+}
+
 function githubToMarkdown(url, owner, repo, readmeContent) {
   let md = `---\ntitle: "${owner}/${repo} — GitHub Repository"\n`;
   md += `source: ${url}\n`;
@@ -1221,6 +1444,48 @@ async function ingestUrl(url, manifest, opts = {}) {
       console.error(`  ✗ GitHub fetch failed: ${err.message}`);
       manifest[url] = { status: 'failed', error: err.message, fetched_at: new Date().toISOString() };
     }
+  } else if (classified.type === 'github_issue') {
+    // Issues and pull requests: the API gives the body and every comment.
+    // The repo README (what the github_repo path fetches) is not the source.
+    const ref = extractGitHubIssue(url);
+    try {
+      console.log(`  Fetching GitHub ${ref.kind} ${ref.owner}/${ref.repo}#${ref.number} via the GitHub API...`);
+      const data = await fetchGitHubIssue(ref);
+      const filename = claimRawFilename(githubIssueFilename(ref), url);
+      fs.writeFileSync(path.join(RAW_DIR, filename), githubIssueToMarkdown(url, ref, data));
+      manifest[url] = {
+        status: 'fetched', file: `raw/${filename}`, type: ref.kind === 'pr' ? 'github_pr' : 'github_issue',
+        source_method: 'github_api', comments: data.comments.length, fetched_at: new Date().toISOString(),
+      };
+      console.log(`  ✓ Saved GitHub ${ref.kind} → raw/${filename} (${data.comments.length} comments)`);
+      appendLog(`Ingested GitHub ${ref.kind}: ${url} → raw/${filename}`);
+    } catch (err) {
+      const hint = /HTTP 403|HTTP 429/.test(err.message) && !(process.env.GITHUB_TOKEN || process.env.GH_TOKEN)
+        ? ' (unauthenticated GitHub API limit is 60 requests/hour; set GITHUB_TOKEN in .env)'
+        : '';
+      console.error(`  ✗ GitHub ${ref.kind} fetch failed: ${err.message.split('\n')[0]}${hint}`);
+      manifest[url] = { status: 'failed', error: err.message, fetched_at: new Date().toISOString() };
+    }
+  } else if (classified.type === 'hn_item') {
+    // Hacker News: the Algolia API returns the item with its whole comment
+    // tree, which the HTML page flattens and the filename used to lose.
+    const id = new URL(url).searchParams.get('id');
+    try {
+      console.log(`  Fetching Hacker News item ${id} via the Algolia API...`);
+      const item = await fetchHnItem(id);
+      const { md, count } = hnToMarkdown(url, item);
+      const filename = claimRawFilename(`news-ycombinator-com-item-${id}.md`, url);
+      fs.writeFileSync(path.join(RAW_DIR, filename), md);
+      manifest[url] = {
+        status: 'fetched', file: `raw/${filename}`, type: 'forum_thread',
+        source_method: 'hn_algolia_api', comments: count, fetched_at: new Date().toISOString(),
+      };
+      console.log(`  ✓ Saved Hacker News item → raw/${filename} (${count} comments)`);
+      appendLog(`Ingested Hacker News item: ${url} → raw/${filename}`);
+    } catch (err) {
+      console.error(`  ✗ Hacker News fetch failed: ${err.message.split('\n')[0]}`);
+      manifest[url] = { status: 'failed', error: err.message, fetched_at: new Date().toISOString() };
+    }
   } else if (classified.type === 'pdf_document') {
     // Strategy: for arxiv PDFs, try the HTML version first (better structure,
     // smaller). If no HTML version exists (common for very recent papers),
@@ -1250,8 +1515,7 @@ async function ingestUrl(url, manifest, opts = {}) {
           .replace(/\s+/g, ' ')
           .trim();
         if (text.length >= 500) {
-          const pathSlug = slugify(new URL(htmlAlt).pathname);
-          const filename = `${slugify(hostname)}-${pathSlug || 'index'}.md`;
+          const filename = claimRawFilename(webRawFilename(htmlAlt), url);
           const filepath = path.join(RAW_DIR, filename);
           let md = `---\ntitle: "${title.replace(/"/g, '\\"')}"\n`;
           md += `source: ${url}\n`;
@@ -1288,8 +1552,7 @@ async function ingestUrl(url, manifest, opts = {}) {
       const firstLines = text.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 20);
       const title = firstLines.find(l => l.length > 8 && l.length < 200) || hostname;
 
-      const pathSlug = slugify(new URL(url).pathname);
-      const filename = `${slugify(hostname)}-${pathSlug || 'index'}.md`;
+      const filename = claimRawFilename(webRawFilename(url), url);
       const filepath = path.join(RAW_DIR, filename);
 
       let md = `---\ntitle: "${title.replace(/"/g, '\\"')}"\n`;
@@ -1348,8 +1611,7 @@ async function ingestUrl(url, manifest, opts = {}) {
       }
 
       const hostname = new URL(url).hostname.replace(/^www\./, '');
-      const pathSlug = slugify(new URL(url).pathname);
-      const filename = `${slugify(hostname)}-${pathSlug || 'index'}.md`;
+      const filename = claimRawFilename(webRawFilename(url), url);
       const filepath = path.join(RAW_DIR, filename);
 
       // Determine type from URL
@@ -1390,8 +1652,7 @@ async function ingestUrl(url, manifest, opts = {}) {
           if (cleaned.length < 200) cleaned = browserText; // fallback to full text
 
           const hostname = new URL(url).hostname.replace(/^www\./, '');
-          const pathSlug = slugify(new URL(url).pathname);
-          const filename = `${slugify(hostname)}-${pathSlug || 'index'}.md`;
+          const filename = claimRawFilename(webRawFilename(url), url);
           const filepath = path.join(RAW_DIR, filename);
 
           // Extract title from first substantial line
@@ -1429,8 +1690,7 @@ async function ingestUrl(url, manifest, opts = {}) {
         const grokText = await fetchViaXaiGrok(url);
         if (grokText && grokText.length > 100) {
           const hostname = new URL(url).hostname.replace(/^www\./, '');
-          const pathSlug = slugify(new URL(url).pathname);
-          const filename = `${slugify(hostname)}-${pathSlug || 'index'}.md`;
+          const filename = claimRawFilename(webRawFilename(url), url);
           const filepath = path.join(RAW_DIR, filename);
 
           let md = `---\ntitle: "Article from ${hostname}"\n`;
