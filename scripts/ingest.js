@@ -6,6 +6,9 @@
  *   node scripts/ingest.js <url>                  # Single URL
  *   node scripts/ingest.js raw_source_list.txt     # Batch from file
  *   node scripts/ingest.js --dry-run <url>         # Test without API calls
+ *   node scripts/ingest.js --refetch <url>         # Fetch again and overwrite an
+ *                                                  # already-fetched source
+ *   node scripts/ingest.js --no-replies <url>      # X posts: skip the replies
  */
 
 require('dotenv').config();
@@ -18,9 +21,10 @@ const crypto = require('crypto');
 // by KB_ENV_FILE. Useful when API tokens are stored alongside other project
 // secrets in a shared file outside the repo. Only the allowlisted ingest
 // secrets are loaded; other secrets in that file are ignored. Does not
-// override existing env vars.
+// override existing env vars. Ingest only reads, so the write-capable
+// X_CONSUMER_* / X_ACCESS_* credentials are deliberately not loaded.
 const KB_ENV_ALLOWED = (key) =>
-  key.startsWith('X_') ||
+  key === 'X_BEARER_TOKEN' ||
   key === 'XAI_API_KEY' ||
   key === 'SCRAPECREATORS_API_KEY';
 
@@ -89,9 +93,23 @@ function httpRequest(url, options = {}) {
       headers: options.headers || {},
     };
     const req = https.request(opts, res => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
+      // Decode once, after concatenation: `body += chunk` decodes each network
+      // chunk separately and turns any multi-byte character that straddles a
+      // chunk boundary into U+FFFD.
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        // Web pages move. Callers opt in, because API requests carry auth
+        // headers that must not follow a redirect to another host.
+        const hops = options.followRedirects || 0;
+        if (hops > 0 && REDIRECT_STATUSES.has(res.statusCode) && res.headers.location) {
+          const next = new URL(res.headers.location, url);
+          if (next.protocol === 'https:') {
+            httpRequest(next.toString(), { ...options, followRedirects: hops - 1 }).then(resolve, reject);
+            return;
+          }
+        }
         if (res.statusCode >= 200 && res.statusCode < 300) {
           resolve({ status: res.statusCode, body });
         } else {
@@ -280,6 +298,63 @@ function extractTweetId(url) {
   return match ? match[1] : null;
 }
 
+// Tweet IDs are snowflakes: the top bits are ms since the Twitter epoch.
+// Returns null for the sequential IDs used before snowflakes (2010).
+function tweetIdMs(tweetId) {
+  const ms = (BigInt(tweetId) >> 22n) + 1288834974657n;
+  if (ms < 1288834974658n + 86400000n) return null;
+  return Number(ms);
+}
+
+// The true post date, for when the source (Grok) does not return one.
+function tweetIdDate(tweetId) {
+  const ms = tweetIdMs(tweetId);
+  return ms === null ? '' : new Date(ms).toISOString().slice(0, 10);
+}
+
+// X API v2 returns post text with &, < and > HTML-escaped. `&amp;` goes last
+// so an escaped literal such as `&amp;lt;` decodes to `&lt;`, not `<`.
+function decodeXEntities(text) {
+  return text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+// Replace t.co short links in post text with the URLs they point to.
+function expandTcoLinks(text, urls) {
+  let out = text;
+  for (const u of urls || []) {
+    const target = u && (u.unwound_url || u.expanded_url);
+    if (u && u.url && target) out = out.split(u.url).join(target);
+  }
+  return out;
+}
+
+function mediaFilename(tweetId, m) {
+  return `${tweetId}_${m.index}.${m.url.includes('.png') ? 'png' : 'jpg'}`;
+}
+
+// Download post images into raw/images/ and return the ones that were saved.
+// Prefers the original size: the default rendition is downscaled, which makes
+// charts and tables hard to read.
+async function downloadPostImages(tweetId, media) {
+  const saved = [];
+  for (const m of media) {
+    const name = mediaFilename(tweetId, m);
+    const imgPath = path.join(IMG_DIR, name);
+    try {
+      try {
+        await downloadImage(`${m.url}?name=orig`, imgPath);
+      } catch {
+        await downloadImage(m.url, imgPath);
+      }
+      console.log(`    ↓ Image saved: images/${name}${m.type === 'photo' ? '' : ` (${m.type} thumbnail)`}`);
+      saved.push(m);
+    } catch (err) {
+      console.log(`    ⚠ Image download failed: ${m.url} — ${err.message}`);
+    }
+  }
+  return saved;
+}
+
 function extractHandle(url) {
   const match = url.match(/(?:x\.com|twitter\.com)\/([^\/\?]+)/);
   return match ? match[1] : 'unknown';
@@ -344,65 +419,435 @@ function extractTweetContent(data) {
   return { text, author, handle, date, likes, retweets, views, media, links };
 }
 
-// ── X API v2 Article (authoritative source for X Articles) ───
+// ── X API v2 (authoritative source for every X post) ─────────
 
-async function fetchViaXApiArticle(url) {
+// The fields requested for a post and for reply searches. A response saved
+// by someone else (--from-json) must be requested with the same fields, or
+// parts of the post will be missing.
+const X_POST_FIELDS = {
+  'tweet.fields': 'created_at,public_metrics,text,lang,article,note_tweet,attachments,entities,author_id,conversation_id',
+  'expansions': 'author_id,attachments.media_keys',
+  'user.fields': 'username,name',
+  'media.fields': 'url,preview_image_url,type',
+};
+const X_SEARCH_FIELDS = {
+  'tweet.fields': 'author_id,created_at,conversation_id,in_reply_to_user_id,referenced_tweets,public_metrics,note_tweet,entities',
+  'expansions': 'author_id,in_reply_to_user_id',
+  'user.fields': 'username,name',
+};
+
+async function fetchViaXApi(url) {
   const bearer = process.env.X_BEARER_TOKEN;
   if (!bearer) {
     throw new Error(
-      'X_BEARER_TOKEN not set.\n' +
-      'Why: Preferred X Article path uses X API v2 article.plain_text field.\n' +
-      'Fix: Add X_BEARER_TOKEN=<your-bearer> to .env (or /knowledge_base/.env.txt).'
+      'X_BEARER_TOKEN not set. (XAI_API_KEY is a Grok key and does not work here.)\n' +
+      'Why: X posts are read from X API v2, which needs an X app bearer token.\n' +
+      'Fix: Add X_BEARER_TOKEN=<your-bearer> to .env, or add KB_ENV_FILE=<path to a\n' +
+      '     dedicated X credentials file> to .env.'
     );
   }
   const tweetId = extractTweetId(url);
   if (!tweetId) throw new Error(`Cannot extract tweet ID from ${url}`);
 
-  const params = new URLSearchParams({
-    'tweet.fields': 'created_at,public_metrics,text,lang,article,note_tweet',
-    'expansions': 'author_id',
-    'user.fields': 'username,name',
-  });
+  const params = new URLSearchParams(X_POST_FIELDS);
   const apiUrl = `https://api.x.com/2/tweets/${tweetId}?${params}`;
   const res = await httpRequest(apiUrl, {
     headers: { 'Authorization': `Bearer ${bearer}` }
   });
-  const data = JSON.parse(res.body);
-  if (!data.data) {
+  return parseXApiPost(JSON.parse(res.body), url, tweetId);
+}
+
+// Turn the body of GET /2/tweets/:id into the post fields the markdown needs.
+// Shared by live fetches and saved responses (--from-json).
+function parseXApiPost(data, url, tweetId) {
+  if (!data || !data.data) {
     throw new Error(`X API returned no data: ${JSON.stringify(data).slice(0, 300)}`);
   }
   const tweet = data.data;
-  // Prefer article.plain_text (X Article long-form). If absent, fall back to
-  // note_tweet.text (long regular tweet, authoritative full text, no truncation).
-  // Both beat the xAI Grok reconstruction path, which hallucinates on recent
-  // posts not yet in the x_search index.
+  // article.plain_text (X Article long-form) > note_tweet.text (long post, no
+  // truncation) > text (regular post; truncated only when note_tweet exists).
   const article = tweet.article;
-  let plainText, sourceMethod, title, isXArticle;
+  let plainText, sourceMethod;
   if (article && article.plain_text) {
     plainText = article.plain_text;
     sourceMethod = 'x_api_v2_article_plain_text';
-    title = article.title || '';
-    isXArticle = true;
+  } else if (article) {
+    // The tweet text of an Article post is only a link to it. Saving that
+    // would look like a successful ingest of an empty source.
+    throw new Error(`Tweet ${tweetId} is an X Article but the API returned no plain_text`);
   } else if (tweet.note_tweet && tweet.note_tweet.text) {
-    plainText = tweet.note_tweet.text;
+    plainText = decodeXEntities(tweet.note_tweet.text);
     sourceMethod = 'x_api_v2_note_tweet_text';
-    title = '';
-    isXArticle = false;
+  } else if (tweet.text) {
+    plainText = decodeXEntities(tweet.text);
+    sourceMethod = 'x_api_v2_text';
   } else {
-    throw new Error(`Tweet ${tweetId} has no article.plain_text or note_tweet.text`);
+    throw new Error(`Tweet ${tweetId} has no article.plain_text, note_tweet.text or text`);
   }
+
   const user = (data.includes?.users || []).find(u => u.id === tweet.author_id) || {};
+  const mediaByKey = new Map((data.includes?.media || []).map(m => [m.media_key, m]));
+  const media = (tweet.attachments?.media_keys || [])
+    .map((key, index) => {
+      const m = mediaByKey.get(key);
+      const mediaUrl = m && (m.url || m.preview_image_url);
+      return mediaUrl ? { url: mediaUrl, type: m.type, index } : null;
+    })
+    .filter(Boolean);
+  // Drop the post's links to its own media; keep everything it points out to.
+  const links = [...(tweet.note_tweet?.entities?.urls || []), ...(tweet.entities?.urls || [])]
+    .filter(u => !u.media_key)
+    .map(u => u.unwound_url || u.expanded_url)
+    .filter(Boolean);
+  const m = tweet.public_metrics || {};
   return {
-    title,
-    plainText,
+    title: (article && article.title) || '',
+    text: plainText,
     sourceMethod,
     author: user.name || '',
     handle: user.username || extractHandle(url),
+    date: tweet.created_at ? tweet.created_at.slice(0, 10) : tweetIdDate(tweetId),
     createdAt: tweet.created_at || '',
-    date: tweet.created_at ? tweet.created_at.slice(0, 10) : new Date().toISOString().slice(0, 10),
-    metrics: tweet.public_metrics || {},
-    isXArticle,
+    authorId: tweet.author_id || '',
+    conversationId: tweet.conversation_id || tweetId,
+    metrics: m,
+    likes: m.like_count || 0,
+    retweets: m.retweet_count || 0,
+    views: m.impression_count || 0,
+    media,
+    links: [...new Set(links)],
+    isXArticle: Boolean(article),
   };
+}
+
+// ── X API v2 replies (conversation search) ───────────────────
+
+// Replies kept per group. X bills each post a search returns. The cap applies
+// to the author's replies and to everyone else's separately, so a busy thread
+// cannot crowd out the author's own follow-ups. Search returns the newest
+// posts first, so when the cap cuts a group off, its oldest replies are the
+// ones missing. The cap counts posts, not pages: full-archive search can
+// return a page with fewer posts than asked for and still give a next_token.
+const X_REPLY_CAP = 100;
+// Stops paging through near-empty full-archive pages forever.
+const X_REPLY_MAX_PAGES = 10;
+// Recent search covers the last 7 days; older posts need full-archive search,
+// which allows 1 request per second.
+const X_RECENT_SEARCH_MAX_AGE_MS = 6.5 * 24 * 3600 * 1000;
+let lastFullArchiveCallMs = 0;
+
+// Returns the raw response bodies, one per page.
+async function xSearchPages(endpoint, query, bearer, startTime) {
+  const pages = [];
+  let nextToken = null, count = 0;
+  do {
+    // Ask only for what the cap leaves; search takes 10 to 100 per page, so a
+    // group can end up to 9 posts over the cap.
+    const want = Math.max(10, Math.min(100, X_REPLY_CAP - count));
+    const params = new URLSearchParams({ query, max_results: String(want), ...X_SEARCH_FIELDS });
+    if (nextToken) params.set('next_token', nextToken);
+    // Full-archive search looks back only 30 days unless given a start time.
+    if (startTime) params.set('start_time', startTime);
+    if (endpoint === 'all') {
+      const wait = lastFullArchiveCallMs + 1100 - Date.now();
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      lastFullArchiveCallMs = Date.now();
+    }
+    const res = await httpRequest(`https://api.x.com/2/tweets/search/${endpoint}?${params}`, {
+      headers: { 'Authorization': `Bearer ${bearer}` }
+    });
+    const data = JSON.parse(res.body);
+    pages.push(data);
+    count += Array.isArray(data.data) ? data.data.length : 0;
+    nextToken = data.meta?.next_token || null;
+  } while (nextToken && count < X_REPLY_CAP && pages.length < X_REPLY_MAX_PAGES);
+  return { pages, truncated: Boolean(nextToken), capped: Boolean(nextToken) && count >= X_REPLY_CAP };
+}
+
+// From raw search pages, the replies below a post: everything in its
+// conversation that descends from it, oldest first. Shared by live fetches
+// and saved responses (--from-json).
+function replyItemsFromPages(post, tweetId, pages) {
+  const conv = post.conversationId || tweetId;
+  const users = new Map();
+  const byId = new Map();
+  for (const page of pages) {
+    for (const t of page.data || []) byId.set(t.id, t);
+    for (const u of page.includes?.users || []) users.set(u.id, u);
+  }
+  const parentOf = t => (t.referenced_tweets || []).find(r => r.type === 'replied_to')?.id || null;
+  // A post that is itself a reply shares its conversation with its ancestors
+  // and siblings: keep only what descends from it.
+  const descends = t => {
+    if (conv === tweetId) return true;
+    const seen = new Set();
+    for (let p = parentOf(t); p && !seen.has(p); p = parentOf(byId.get(p) || {})) {
+      if (p === tweetId) return true;
+      seen.add(p);
+    }
+    return false;
+  };
+  return [...byId.values()]
+    .filter(t => t.id !== tweetId && (!t.conversation_id || t.conversation_id === conv) && descends(t))
+    .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1))
+    .map(t => {
+      const user = users.get(t.author_id) || {};
+      const parentId = parentOf(t);
+      const parentAuthorId = t.in_reply_to_user_id || byId.get(parentId)?.author_id;
+      const raw = t.note_tweet?.text || t.text || '';
+      const urls = [...(t.note_tweet?.entities?.urls || []), ...(t.entities?.urls || [])];
+      return {
+        id: t.id,
+        handle: user.username || 'unknown',
+        name: user.name || '',
+        createdAt: t.created_at || '',
+        likes: t.public_metrics?.like_count || 0,
+        parentId,
+        parentHandle: users.get(parentAuthorId)?.username || '',
+        byAuthor: t.author_id === post.authorId,
+        text: expandTcoLinks(decodeXEntities(raw), urls),
+      };
+    });
+}
+
+// Fetch the replies below a post, with the author's own replies searched
+// separately so a busy thread cannot crowd them out.
+async function fetchXReplies(post, tweetId) {
+  const bearer = process.env.X_BEARER_TOKEN;
+  if (!bearer) throw new Error('X_BEARER_TOKEN not set');
+  const postMs = Date.parse(post.createdAt || tweetIdDate(tweetId));
+  const endpoint = Date.now() - postMs < X_RECENT_SEARCH_MAX_AGE_MS ? 'recent' : 'all';
+  const conv = post.conversationId || tweetId;
+  // No reply is older than the post it answers.
+  const startTime = endpoint === 'all' && Number.isFinite(postMs)
+    ? new Date(postMs).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    : undefined;
+  const own = await xSearchPages(endpoint, `conversation_id:${conv} from:${post.handle}`, bearer, startTime);
+  const others = await xSearchPages(endpoint, `conversation_id:${conv} -from:${post.handle}`, bearer, startTime);
+  return {
+    endpoint,
+    items: replyItemsFromPages(post, tweetId, [...own.pages, ...others.pages]),
+    truncated: own.truncated || others.truncated,
+    capped: own.capped || others.capped,
+    replyCount: post.metrics?.reply_count,
+    rootId: tweetId,
+    fetchedOn: new Date().toISOString().slice(0, 10),
+  };
+}
+
+// Write an X API post to raw/ (with its images and replies) and record it in
+// the manifest.
+async function saveXApiPost(url, post, tweetId, manifest, opts = {}) {
+  post.media = await downloadPostImages(tweetId, post.media);
+  // A saved response brings its own replies, if any: never call the API for it.
+  if (opts.replies !== false && !post.savedBy) {
+    try {
+      post.replies = await fetchXReplies(post, tweetId);
+      console.log(`    ↳ ${post.replies.items.length} replies (X API ${post.replies.endpoint} search)` +
+        (post.replies.capped ? ' — stopped at the cap, so the oldest are missing'
+          : post.replies.truncated ? ' — search still had more pages, so some may be missing' : ''));
+    } catch (err) {
+      // Replies are optional: the post itself is still saved.
+      post.repliesError = err.message.split('\n')[0].slice(0, 200);
+      console.log(`    ⚠ Replies not fetched: ${post.repliesError}`);
+    }
+  }
+  const filename = `${post.handle}-${tweetId}.md`;
+  const md = post.isXArticle
+    ? articleToMarkdown(url, post.text, post.handle, post) + '\n' + mediaAndLinksMarkdown(tweetId, post)
+    : tweetToMarkdown(url, post, tweetId);
+  fs.writeFileSync(path.join(RAW_DIR, filename), md + repliesMarkdown(post));
+  manifest[url] = {
+    status: 'fetched',
+    file: `raw/${filename}`,
+    type: post.isXArticle ? 'x_article' : 'tweet',
+    source_method: post.sourceMethod,
+    links_found: post.links,
+    fetched_at: new Date().toISOString(),
+  };
+  if (post.replies) manifest[url].replies_fetched = post.replies.items.length;
+  if (post.repliesError) manifest[url].replies_error = post.repliesError;
+  if (post.savedBy) {
+    manifest[url].saved_by = post.savedBy;
+    manifest[url].saved_at = post.savedAt;
+    manifest[url].saved_response = post.savedResponse;
+  }
+  const label = post.isXArticle ? 'X Article' : 'tweet';
+  const verb = opts.refetch ? 'Re-fetched' : 'Saved';
+  const via = post.savedBy ? `${post.sourceMethod}, saved by ${post.savedBy}` : post.sourceMethod;
+  console.log(`  ✓ ${verb} ${label} → raw/${filename} (${post.text.length} chars, ${post.media.length} images, ${via})`);
+  appendLog(`${opts.refetch ? 'Re-fetched' : 'Ingested'} ${label} via ${via}: ${url} → raw/${filename}` +
+    (post.replies ? ` (${post.replies.items.length} replies)` : ''));
+}
+
+// ── Saved X API responses (--from-json) ──────────────────────
+//
+// Builds a raw/ file from X API v2 responses that a contributor with their
+// own X access fetched and saved, so this KB's token is not needed. The same
+// parsing code runs as for a live fetch, the file records who saved the
+// responses, and a copy of them goes to raw/json/ so the file can be rebuilt
+// and compared. One JSON file per post:
+//
+//   {
+//     "url":      "https://x.com/<handle>/status/<id>",
+//     "saved_by": "<who fetched it, e.g. grok-scout>",
+//     "saved_at": "<ISO time of the fetch>",
+//     "post":     <body of GET /2/tweets/<id>, unmodified>,
+//     "replies":  [<body of each GET /2/tweets/search/* page>, ...]   (optional)
+//   }
+//
+// Request the post with X_POST_FIELDS and the replies with X_SEARCH_FIELDS
+// (query "conversation_id:<id>"). Bodies must be saved exactly as X returned
+// them: a rewritten or reconstructed body is not a source.
+
+// Created times that disagree with the snowflake time in the ID mean the body
+// was not saved as X returned it. X gives created_at to the second.
+const SNOWFLAKE_TOLERANCE_MS = 1500;
+
+function createdAtMismatch(t) {
+  if (!t || typeof t.id !== 'string' || !/^\d+$/.test(t.id) || !t.created_at) return false;
+  const idMs = tweetIdMs(t.id);
+  const createdMs = Date.parse(t.created_at);
+  if (idMs === null) return false;
+  return !Number.isFinite(createdMs) || Math.abs(idMs - createdMs) > SNOWFLAKE_TOLERANCE_MS;
+}
+
+// Returns a list of problems; empty means the file can be used.
+function validateSavedResponse(bundle) {
+  const problems = [];
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) return ['not a JSON object'];
+  const url = typeof bundle.url === 'string' ? bundle.url : '';
+  const tweetId = extractTweetId(url);
+  if (!url || classifyUrl(url).type !== 'x_tweet' || !tweetId) {
+    problems.push('"url" must be an https://x.com/<handle>/status/<id> link');
+  }
+  // saved_by goes into YAML frontmatter, so keep it to plain characters.
+  if (typeof bundle.saved_by !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}$/.test(bundle.saved_by)) {
+    problems.push('"saved_by" must name who fetched it (letters, digits, space, . _ -; up to 60 characters)');
+  }
+  const savedMs = Date.parse(bundle.saved_at);
+  if (typeof bundle.saved_at !== 'string' || !Number.isFinite(savedMs)) {
+    problems.push('"saved_at" must be an ISO date-time');
+  } else if (savedMs > Date.now() + 86400000) {
+    problems.push('"saved_at" is in the future');
+  }
+  const t = bundle.post && bundle.post.data;
+  if (!t || typeof t !== 'object') {
+    problems.push('"post" must be the GET /2/tweets/<id> body, with a "data" object');
+  } else {
+    if (tweetId && t.id !== tweetId) problems.push(`"post.data.id" is ${JSON.stringify(t.id)}, but the URL is for ${tweetId}`);
+    const missing = ['created_at', 'author_id', 'conversation_id'].filter(f => !t[f]);
+    if (missing.length) problems.push(`"post.data" lacks ${missing.join(', ')}: request it with X_POST_FIELDS from ingest.js`);
+    const author = (bundle.post.includes?.users || []).find(u => u && u.id === t.author_id);
+    if (t.author_id && !author) {
+      problems.push('"post.includes.users" lacks the author: request expansions=author_id');
+    }
+    // The username becomes the file name, and the name and article title go
+    // into the frontmatter.
+    if (author && (typeof author.username !== 'string' || !/^[A-Za-z0-9_]{1,50}$/.test(author.username))) {
+      problems.push('the author\'s username is not an X username');
+    }
+    if ([author && author.name, t.article && t.article.title].some(s => typeof s === 'string' && /[\r\n]/.test(s))) {
+      problems.push('the author\'s name or the article title contains a line break');
+    }
+    // Media is downloaded, so only from X's media host.
+    const offHost = (bundle.post.includes?.media || [])
+      .flatMap(m => [m && m.url, m && m.preview_image_url])
+      .filter(u => u && !String(u).startsWith('https://pbs.twimg.com/'));
+    if (offHost.length) problems.push(`media URLs must be on https://pbs.twimg.com/ (got ${String(offHost[0]).slice(0, 80)})`);
+    if (createdAtMismatch(t)) problems.push('"post.data.created_at" disagrees with the time in the post ID');
+    if (Number.isFinite(savedMs) && t.created_at && Date.parse(t.created_at) > savedMs) {
+      problems.push('"saved_at" is earlier than the post');
+    }
+  }
+  if (bundle.replies !== undefined) {
+    if (!Array.isArray(bundle.replies) || bundle.replies.some(p => !p || typeof p !== 'object' || (p.data !== undefined && !Array.isArray(p.data)))) {
+      problems.push('"replies" must be a list of GET /2/tweets/search/* bodies');
+    } else {
+      const bad = bundle.replies.flatMap(p => p.data || []).filter(createdAtMismatch).map(r => r.id);
+      if (bad.length) problems.push(`created_at disagrees with the post ID for ${bad.length} replies (${bad.slice(0, 5).join(', ')})`);
+    }
+  }
+  return problems;
+}
+
+// The manifest key already used for this post, if any: the same post is often
+// listed under URLs that differ only in their query string.
+function manifestKeyForTweet(manifest, url, tweetId) {
+  if (manifest[url]?.status === 'fetched') return url;
+  return Object.keys(manifest).find(k => manifest[k].status === 'fetched' &&
+    classifyUrl(k).type === 'x_tweet' && extractTweetId(k) === tweetId) || url;
+}
+
+// The manifest key to use for a URL. An X post already fetched under another
+// URL keeps that entry, so it is skipped (or, with --refetch, updated in
+// place) instead of being fetched again under a second key.
+function manifestKeyForUrl(manifest, url) {
+  if (classifyUrl(url).type !== 'x_tweet') return url;
+  const tweetId = extractTweetId(url);
+  return tweetId ? manifestKeyForTweet(manifest, url, tweetId) : url;
+}
+
+// Returns 'fetched', 'skipped' or 'dry-run'; throws if the file is unusable.
+async function ingestFromJson(file, manifest, opts = {}) {
+  let text, bundle;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+    bundle = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`not readable JSON: ${err.message}`);
+  }
+  const problems = validateSavedResponse(bundle);
+  if (problems.length) throw new Error(problems.join('; '));
+
+  const tweetId = extractTweetId(bundle.url);
+  const key = manifestKeyForTweet(manifest, bundle.url, tweetId);
+  if (manifest[key] && manifest[key].status === 'fetched' && !opts.refetch) {
+    console.log(`  SKIP: Already fetched → ${manifest[key].file} (pass --refetch to replace it)`);
+    return 'skipped';
+  }
+
+  const post = parseXApiPost(bundle.post, key, tweetId);
+  post.savedBy = bundle.saved_by;
+  post.savedAt = new Date(Date.parse(bundle.saved_at)).toISOString(); // normalized for the frontmatter
+  post.fetchedOn = post.savedAt.slice(0, 10);
+  if (opts.replies !== false && Array.isArray(bundle.replies)) {
+    post.replies = {
+      savedBy: bundle.saved_by,
+      items: replyItemsFromPages(post, tweetId, bundle.replies),
+      truncated: false,
+      replyCount: post.metrics?.reply_count,
+      rootId: tweetId,
+      fetchedOn: post.fetchedOn,
+    };
+  }
+  const name = `${post.handle}-${tweetId}.json`;
+  post.savedResponse = `raw/json/${name}`;
+
+  if (opts.dryRun) {
+    console.log(`  DRY-RUN: valid. Would write raw/${post.handle}-${tweetId}.md ` +
+      `(${post.isXArticle ? 'X Article' : 'tweet'}, ${post.text.length} chars, ${post.sourceMethod}, ` +
+      `${post.media.length} images, ${post.replies ? `${post.replies.items.length} replies` : 'no replies'}, saved by ${post.savedBy})`);
+    return 'dry-run';
+  }
+  // Keep the responses exactly as given, next to the file built from them.
+  fs.mkdirSync(path.join(RAW_DIR, 'json'), { recursive: true });
+  fs.writeFileSync(path.join(RAW_DIR, 'json', name), text);
+  await saveXApiPost(key, post, tweetId, manifest, { ...opts, refetch: Boolean(manifest[key]) });
+  return 'fetched';
+}
+
+// The .json files named on the command line; a folder means every .json in it.
+function expandJsonInputs(inputs) {
+  const files = [];
+  for (const input of inputs) {
+    if (fs.existsSync(input) && fs.statSync(input).isDirectory()) {
+      files.push(...fs.readdirSync(input).filter(f => f.endsWith('.json')).sort().map(f => path.join(input, f)));
+    } else {
+      files.push(input);
+    }
+  }
+  return files;
 }
 
 // ── xAI Grok API (for X Articles — last resort only) ────────
@@ -484,6 +929,68 @@ function githubToMarkdown(url, owner, repo, readmeContent) {
 
 // ── Markdown Generation ──────────────────────────────────────
 
+function mediaAndLinksMarkdown(tweetId, { media, links }) {
+  let md = '';
+  if (media.length > 0) {
+    md += `\n## Media\n`;
+    media.forEach(m => {
+      const alt = m.type && m.type !== 'photo' ? `${m.type} thumbnail` : 'image';
+      md += `- ![${alt}](images/${mediaFilename(tweetId, m)})\n`;
+    });
+  }
+  if (links.length > 0) {
+    md += `\n## Links\n`;
+    links.forEach(l => { md += `- ${l}\n`; });
+  }
+  return md;
+}
+
+// The replies section of an X post. Other accounts' replies are their claims,
+// so the header says so; a reader compiling the source should attribute them.
+function repliesMarkdown(post) {
+  if (post.repliesError) {
+    return `\n## Replies\n\nNot fetched: ${post.repliesError}\n`;
+  }
+  const r = post.replies;
+  if (!r) return '';
+  const search = r.endpoint === 'all' ? 'full-archive' : 'recent';
+  const direct = r.items.filter(t => t.parentId === r.rootId).length;
+  let md = `\n## Replies\n\n`;
+  md += r.savedBy
+    ? `${r.items.length} replies (${direct} direct) from X API search results saved by ${r.savedBy} on ${r.fetchedOn}`
+    : `${r.items.length} replies (${direct} direct) fetched ${r.fetchedOn} through X API ${search} search`;
+  if (typeof r.replyCount === 'number') md += `; X's reply count for the post was ${r.replyCount}`;
+  md += r.capped
+    ? `. Stopped at the ${X_REPLY_CAP}-post cap per group, so the oldest replies are missing.`
+    : r.truncated
+      ? `. Search still had more pages after ${X_REPLY_MAX_PAGES} requests per group, so some replies may be missing.`
+      : '.';
+  md += ` Search can miss replies, for example from protected accounts.` +
+        ` Replies by other accounts are their own claims and have not been verified.\n`;
+  const group = (title, items) => {
+    if (items.length === 0) return '';
+    let out = `\n### ${title}\n\n`;
+    for (const t of items) {
+      const when = t.createdAt ? `${t.createdAt.slice(0, 16).replace('T', ' ')} UTC` : '';
+      const to = t.parentHandle ? `reply to @${t.parentHandle}` : 'reply';
+      const meta = [when, `${t.likes} ${t.likes === 1 ? 'like' : 'likes'}`, to].filter(Boolean).join(' · ');
+      out += `- **@${t.handle}**${t.name ? ` (${t.name})` : ''} · ${meta} · <https://x.com/${t.handle}/status/${t.id}>\n`;
+      out += t.text.split(/\r?\n/).map(line => `  > ${line}`).join('\n') + '\n';
+    }
+    return out;
+  };
+  md += group(`By the author (@${post.handle})`, r.items.filter(t => t.byAuthor));
+  md += group('By others', r.items.filter(t => !t.byAuthor));
+  if (r.items.length === 0) md += `\nNo replies found.\n`;
+  return md;
+}
+
+// Frontmatter lines for a file built from a saved response (--from-json).
+function savedFrontmatter(post) {
+  if (!post.savedBy) return '';
+  return `saved_by: ${post.savedBy}\nsaved_at: ${post.savedAt}\nsaved_response: ${post.savedResponse}\n`;
+}
+
 function tweetToMarkdown(url, content, tweetId) {
   const { text, author, handle, date, likes, retweets, views, media, links } = content;
 
@@ -492,25 +999,16 @@ function tweetToMarkdown(url, content, tweetId) {
   md += `author: ${author}\n`;
   md += `handle: ${handle}\n`;
   md += `date: ${date}\n`;
-  md += `fetched: ${new Date().toISOString().slice(0, 10)}\n`;
+  md += `fetched: ${content.fetchedOn || new Date().toISOString().slice(0, 10)}\n`;
   md += `type: tweet\n`;
   md += `status: raw\n`;
+  if (content.sourceMethod) md += `source_method: ${content.sourceMethod}\n`;
+  md += savedFrontmatter(content);
+  if (content.replies) md += `replies_fetched: ${content.replies.items.length}\n`;
   md += `---\n\n`;
   md += `# ${author} (@${handle})\n\n`;
   md += `${text}\n`;
-
-  if (media.length > 0) {
-    md += `\n## Media\n`;
-    media.forEach(m => {
-      const ext = m.url.includes('.png') ? 'png' : 'jpg';
-      md += `- ![image](images/${tweetId}_${m.index}.${ext})\n`;
-    });
-  }
-
-  if (links.length > 0) {
-    md += `\n## Links\n`;
-    links.forEach(l => { md += `- ${l}\n`; });
-  }
+  md += mediaAndLinksMarkdown(tweetId, { media, links });
 
   md += `\n## Engagement\n`;
   md += `- ${likes.toLocaleString()} likes | ${retweets.toLocaleString()} retweets | ${Number(views).toLocaleString()} views\n`;
@@ -537,10 +1035,13 @@ function articleToMarkdown(url, text, handle, meta = {}) {
   if (meta.author) md += `author: ${meta.author}\n`;
   md += `handle: ${handle}\n`;
   md += `date: ${date}\n`;
-  md += `fetched: ${new Date().toISOString().slice(0, 10)}\n`;
+  md += `fetched: ${meta.fetchedOn || new Date().toISOString().slice(0, 10)}\n`;
   md += `type: ${isXArticle ? 'article' : 'tweet'}\n`;
   md += `status: raw\n`;
   if (meta.sourceMethod) md += `source_method: ${meta.sourceMethod}\n`;
+  md += savedFrontmatter(meta);
+  if (meta.sourceMethod === 'xai_grok_fallback') md += `verified: false\n`;
+  if (meta.replies) md += `replies_fetched: ${meta.replies.items.length}\n`;
   md += `---\n\n`;
 
   if (meta.title) md += `# ${meta.title}\n\n`;
@@ -561,14 +1062,17 @@ function articleToMarkdown(url, text, handle, meta = {}) {
 
 // ── Main Ingest Logic ────────────────────────────────────────
 
-async function ingestUrl(url, manifest, dryRun = false) {
+// opts: { dryRun, refetch, replies }. With refetch, an already-fetched URL is
+// fetched again; main() keeps the old manifest entry if that fails.
+async function ingestUrl(url, manifest, opts = {}) {
+  const dryRun = Boolean(opts.dryRun);
   // Already fetched?
-  if (manifest[url] && manifest[url].status === 'fetched') {
+  if (manifest[url] && manifest[url].status === 'fetched' && !opts.refetch) {
     console.log(`  SKIP: Already fetched → ${manifest[url].file}`);
     return;
   }
-  // Pending manual entries stay skipped unless status was reset to needs_refetch
-  if (manifest[url] && manifest[url].status === 'pending_manual') {
+  // Pending manual entries stay skipped unless --refetch is passed
+  if (manifest[url] && manifest[url].status === 'pending_manual' && !opts.refetch) {
     console.log(`  SKIP: Pending manual fetch`);
     return;
   }
@@ -589,56 +1093,55 @@ async function ingestUrl(url, manifest, dryRun = false) {
   const handle = extractHandle(url);
 
   if (classified.type === 'x_tweet') {
+    // X API first: it is the source of record, returns every post kind in
+    // full, and includes media. The rest of the chain runs only if it fails.
+    let post = null;
+    let xApiErr = null;
     try {
-      // Try ScrapeCreators first
+      console.log(`  Fetching via X API v2...`);
+      post = await fetchViaXApi(url);
+    } catch (err) {
+      xApiErr = err;
+      console.log(`  X API failed: ${err.message}`);
+    }
+    if (post) {
+      await saveXApiPost(url, post, tweetId, manifest, opts);
+      return;
+    }
+    if (opts.refetch) {
+      // A re-fetch exists to replace a source with the authoritative text.
+      // Falling back to ScrapeCreators or Grok could overwrite it with worse.
+      console.error(`  ✗ Re-fetch needs the X API, which failed.`);
+      return;
+    }
+
+    try {
       console.log(`  Fetching via ScrapeCreators...`);
       const data = await fetchViaScrapeCreators(url);
       const content = extractTweetContent(data);
 
       const isUrlOnly = /^\s*https?:\/\/\S+\s*$/.test(content.text);
       if (!content.text || content.text.length < 100 || isUrlOnly) {
-        // Likely an X Article. Try X API v2 article.plain_text first
-        // (authoritative). Fall back to xAI Grok only if X API fails.
-        console.log(`  Short/empty content. Trying X API v2 article endpoint...`);
-        let articleText = null;
-        let meta = {};
-        let sourceMethod = null;
-        let isXArticle = true;
-        try {
-          const xApi = await fetchViaXApiArticle(url);
-          articleText = xApi.plainText;
-          isXArticle = xApi.isXArticle;
-          meta = {
-            title: xApi.title,
-            author: xApi.author,
-            date: xApi.date,
-            metrics: xApi.metrics,
-            isXArticle,
-          };
-          sourceMethod = xApi.sourceMethod;
-          console.log(`  ✓ X API v2 (${sourceMethod.replace('x_api_v2_', '')}): ${articleText.length} chars${xApi.title ? ` — "${xApi.title}"` : ''}`);
-        } catch (xApiErr) {
-          console.log(`  X API article failed: ${xApiErr.message.split('\n')[0]}`);
-          console.log(`  Falling back to xAI Grok (may hallucinate)...`);
-          articleText = await fetchViaXaiGrok(url);
-          sourceMethod = 'xai_grok_fallback';
-        }
+        // Likely an X Article, and X API (the only authoritative source for
+        // those) already failed above. Grok is the last resort.
+        console.log(`  Short/empty content. Falling back to xAI Grok (may hallucinate)...`);
+        const articleText = await fetchViaXaiGrok(url);
+        const sourceMethod = 'xai_grok_fallback';
+        const meta = { date: tweetIdDate(tweetId) };
         if (articleText) {
           meta.sourceMethod = sourceMethod;
           const filename = `${handle}-${tweetId}.md`;
           const filepath = path.join(RAW_DIR, filename);
           fs.writeFileSync(filepath, articleToMarkdown(url, articleText, handle, meta));
-          const manifestType = isXArticle ? 'x_article' : 'tweet';
-          const label = isXArticle ? 'X Article' : 'long tweet';
           manifest[url] = {
             status: 'fetched',
             file: `raw/${filename}`,
-            type: manifestType,
+            type: 'x_article',
             source_method: sourceMethod,
             fetched_at: new Date().toISOString(),
           };
-          console.log(`  ✓ Saved ${label} → raw/${filename} (${articleText.length} chars, ${sourceMethod})`);
-          appendLog(`Ingested ${label} via ${sourceMethod}: ${url} → raw/${filename}`);
+          console.log(`  ⚠ Saved UNVERIFIED Grok reconstruction → raw/${filename} (${articleText.length} chars, no images)`);
+          appendLog(`Ingested UNVERIFIED via ${sourceMethod}: ${url} → raw/${filename}`);
           return;
         }
       }
@@ -648,17 +1151,7 @@ async function ingestUrl(url, manifest, dryRun = false) {
       const filepath = path.join(RAW_DIR, filename);
       fs.writeFileSync(filepath, tweetToMarkdown(url, content, tweetId));
 
-      // Download images
-      for (const m of content.media) {
-        try {
-          const ext = m.url.includes('.png') ? 'png' : 'jpg';
-          const imgPath = path.join(IMG_DIR, `${tweetId}_${m.index}.${ext}`);
-          await downloadImage(m.url, imgPath);
-          console.log(`    ↓ Image saved: images/${tweetId}_${m.index}.${ext}`);
-        } catch (err) {
-          console.log(`    ⚠ Image download failed: ${err.message}`);
-        }
-      }
+      await downloadPostImages(tweetId, content.media);
 
       manifest[url] = {
         status: 'fetched',
@@ -672,62 +1165,41 @@ async function ingestUrl(url, manifest, dryRun = false) {
       appendLog(`Ingested tweet: ${url} → raw/${filename}`);
 
     } catch (err) {
-      // ScrapeCreators failed entirely. Try X API v2 article endpoint first
-      // (authoritative, no hallucination). Grok only as last resort.
+      // X API and ScrapeCreators both failed. Grok only as last resort.
       console.log(`  ScrapeCreators failed: ${err.message}`);
-      let articleText = null;
-      let meta = {};
-      let sourceMethod = null;
-
-      let isXArticle = true;
+      console.log(`  Falling back to xAI Grok (may hallucinate)...`);
+      let articleText = '';
+      let grokError = 'returned no text';
       try {
-        console.log(`  Trying X API v2 article endpoint...`);
-        const xApi = await fetchViaXApiArticle(url);
-        articleText = xApi.plainText;
-        isXArticle = xApi.isXArticle;
-        meta = {
-          title: xApi.title,
-          author: xApi.author,
-          date: xApi.date,
-          metrics: xApi.metrics,
-          isXArticle,
-        };
-        sourceMethod = xApi.sourceMethod;
-        console.log(`  ✓ X API v2 (${sourceMethod.replace('x_api_v2_', '')}): ${articleText.length} chars${xApi.title ? ` — "${xApi.title}"` : ''}`);
-      } catch (xApiErr) {
-        console.log(`  X API article failed: ${xApiErr.message.split('\n')[0]}`);
-        console.log(`  Falling back to xAI Grok (may hallucinate)...`);
-        try {
-          articleText = await fetchViaXaiGrok(url);
-          sourceMethod = 'xai_grok_fallback';
-        } catch (grokErr) {
-          console.error(`  ✗ ScrapeCreators + X API + Grok all failed.`);
-          manifest[url] = {
-            status: 'failed',
-            error: `ScrapeCreators: ${err.message}; XApi: ${xApiErr.message}; Grok: ${grokErr.message}`,
-            fetched_at: new Date().toISOString(),
-          };
-          return;
-        }
+        articleText = await fetchViaXaiGrok(url);
+      } catch (grokErr) {
+        grokError = grokErr.message;
       }
-
-      if (articleText) {
-        meta.sourceMethod = sourceMethod;
-        const filename = `${handle}-${tweetId}.md`;
-        const filepath = path.join(RAW_DIR, filename);
-        fs.writeFileSync(filepath, articleToMarkdown(url, articleText, handle, meta));
-        const manifestType = isXArticle ? 'x_article' : 'tweet';
-        const label = isXArticle ? 'X Article' : 'long tweet';
+      if (!articleText) {
+        console.error(`  ✗ X API + ScrapeCreators + Grok all failed.`);
         manifest[url] = {
-          status: 'fetched',
-          file: `raw/${filename}`,
-          type: manifestType,
-          source_method: sourceMethod,
+          status: 'failed',
+          error: `XApi: ${xApiErr.message}; ScrapeCreators: ${err.message}; Grok: ${grokError}`,
           fetched_at: new Date().toISOString(),
         };
-        console.log(`  ✓ Saved ${label} → raw/${filename} (${articleText.length} chars, ${sourceMethod})`);
-        appendLog(`Ingested ${label} via ${sourceMethod} (ScrapeCreators down): ${url} → raw/${filename}`);
+        return;
       }
+
+      const sourceMethod = 'xai_grok_fallback';
+      const filename = `${handle}-${tweetId}.md`;
+      fs.writeFileSync(
+        path.join(RAW_DIR, filename),
+        articleToMarkdown(url, articleText, handle, { date: tweetIdDate(tweetId), sourceMethod })
+      );
+      manifest[url] = {
+        status: 'fetched',
+        file: `raw/${filename}`,
+        type: 'x_article',
+        source_method: sourceMethod,
+        fetched_at: new Date().toISOString(),
+      };
+      console.log(`  ⚠ Saved UNVERIFIED Grok reconstruction → raw/${filename} (${articleText.length} chars, no images)`);
+      appendLog(`Ingested UNVERIFIED via ${sourceMethod}: ${url} → raw/${filename}`);
     }
   } else if (classified.type === 'github_repo') {
     const info = extractGitHubInfo(url);
@@ -761,7 +1233,7 @@ async function ingestUrl(url, manifest, dryRun = false) {
     if (htmlAlt) {
       try {
         console.log(`  Trying arxiv HTML version: ${htmlAlt}`);
-        const res = await httpRequest(htmlAlt);
+        const res = await httpRequest(htmlAlt, { followRedirects: 5 });
         const html = res.body;
         const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
         const title = titleMatch ? titleMatch[1].trim() : hostname;
@@ -845,7 +1317,7 @@ async function ingestUrl(url, manifest, dryRun = false) {
     // Fetch HTML, strip tags, save as markdown
     try {
       console.log(`  Fetching web article...`);
-      const res = await httpRequest(url);
+      const res = await httpRequest(url, { followRedirects: 5 });
       const html = res.body;
 
       // Extract title from <title> tag
@@ -945,7 +1417,13 @@ async function ingestUrl(url, manifest, dryRun = false) {
         console.log(`  agent-browser failed: ${browserErr.message}`);
       }
 
-      // Fallback 2: xAI Grok
+      // Fallback 2: xAI Grok — never for a re-fetch, whose point is to
+      // replace a source with fetched text, not a model's reconstruction.
+      if (opts.refetch) {
+        console.error(`  ✗ Re-fetch failed; skipping the Grok fallback.`);
+        manifest[url] = { status: 'failed', error: err.message, fetched_at: new Date().toISOString() };
+        return;
+      }
       console.log(`  Falling back to xAI Grok...`);
       try {
         const grokText = await fetchViaXaiGrok(url);
@@ -981,17 +1459,53 @@ async function ingestUrl(url, manifest, dryRun = false) {
 
 async function main() {
   const args = process.argv.slice(2);
+  const FLAGS = ['--dry-run', '--refetch', '--no-replies', '--from-json'];
   const dryRun = args.includes('--dry-run');
-  const inputs = args.filter(a => a !== '--dry-run');
+  const refetch = args.includes('--refetch');
+  const fromJson = args.includes('--from-json');
+  const opts = { dryRun, refetch, replies: !args.includes('--no-replies') };
+  const unknown = args.filter(a => a.startsWith('--') && !FLAGS.includes(a));
+  const inputs = args.filter(a => !FLAGS.includes(a));
 
-  if (inputs.length === 0) {
-    console.error('Usage: node scripts/ingest.js [--dry-run] <url-or-file>');
+  if (inputs.length === 0 || unknown.length > 0) {
+    if (unknown.length > 0) console.error(`Unknown option: ${unknown.join(' ')}`);
+    console.error('Usage: node scripts/ingest.js [--dry-run] [--refetch] [--no-replies] <url-or-file>');
+    console.error('       node scripts/ingest.js --from-json [--dry-run] [--refetch] [--no-replies] <file.json-or-folder>');
     console.error('  Single URL:  node scripts/ingest.js https://x.com/user/status/123');
     console.error('  Batch file:  node scripts/ingest.js raw_source_list.txt');
+    console.error('  --refetch     fetch again and overwrite sources already fetched');
+    console.error('  --no-replies  X posts: do not fetch the replies');
+    console.error('  --from-json   build X post files from X API responses someone saved (format: see ingest.js)');
     process.exit(1);
   }
 
   const manifest = loadManifest();
+
+  if (fromJson) {
+    if (inputs.some(i => /^https?:\/\//i.test(i))) {
+      console.error('With --from-json, give saved .json files or folders of them, not URLs.');
+      process.exit(1);
+    }
+    const files = expandJsonInputs(inputs);
+    console.log(`\nKB Ingest — ${files.length} saved X API response file(s)${dryRun ? ' [DRY RUN]' : ''}\n`);
+    let fetched = 0, skipped = 0, failed = 0;
+    for (let i = 0; i < files.length; i++) {
+      console.log(`[${i + 1}/${files.length}] ${files[i]}`);
+      try {
+        const result = await ingestFromJson(files[i], manifest, opts);
+        if (result === 'fetched') fetched++;
+        if (result === 'skipped') skipped++;
+      } catch (err) {
+        console.error(`  ✗ Not used: ${err.message}`);
+        failed++;
+      }
+      if (!dryRun) saveManifest(manifest);
+    }
+    console.log(`\nDone. Built: ${fetched} | Skipped: ${skipped} | Failed: ${failed}`);
+    if (!dryRun) appendLog(`Saved-response ingest complete: ${fetched} built, ${skipped} skipped, ${failed} failed from ${files.length} files`);
+    if (failed > 0) process.exitCode = 1;
+    return;
+  }
   let urls = [];
 
   for (const input of inputs) {
@@ -1009,15 +1523,21 @@ async function main() {
   let fetched = 0, skipped = 0, failed = 0;
 
   for (let i = 0; i < urls.length; i++) {
-    const url = urls[i];
-    console.log(`[${i + 1}/${urls.length}] ${url}`);
-    const before = manifest[url]?.status;
-    await ingestUrl(url, manifest, dryRun);
-    const after = manifest[url]?.status;
+    console.log(`[${i + 1}/${urls.length}] ${urls[i]}`);
+    const url = manifestKeyForUrl(manifest, urls[i]);
+    if (url !== urls[i]) console.log(`  Same post as ${url}`);
+    const previous = manifest[url];
+    await ingestUrl(url, manifest, opts);
+    const current = manifest[url];
 
-    if (before === 'fetched') skipped++;
-    else if (after === 'fetched') fetched++;
-    else if (after === 'failed') failed++;
+    if (previous?.status === 'fetched' && !refetch) skipped++;
+    else if (current !== previous && current?.status === 'fetched') fetched++;
+    else if (refetch && previous?.status === 'fetched' && !dryRun) {
+      // A failed re-fetch leaves the old file in place; keep its record too.
+      manifest[url] = previous;
+      console.log(`  Kept the existing ${previous.file}.`);
+      failed++;
+    } else if (current?.status === 'failed') failed++;
 
     // Save manifest after each URL (resume-from-failure)
     saveManifest(manifest);
