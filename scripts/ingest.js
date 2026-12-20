@@ -22,9 +22,11 @@ require('dotenv').config();
 // `X_BEARER_TOKEN=<your-x-api-bearer-here>`. A placeholder is not a key: if
 // it stayed set, it would be sent to the API (HTTP 401) and would stop
 // KB_ENV_FILE below from supplying the real value, because that loader never
-// overrides a key that is already set. Treat `<...>` values as unset.
+// overrides a key that is already set. Treat `<...>` values as unset, here
+// and in the shared file.
+const isPlaceholder = (value) => /^\s*<[^>]*>\s*$/.test(value || '');
 for (const key of ['X_BEARER_TOKEN', 'XAI_API_KEY', 'SCRAPECREATORS_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN']) {
-  if (/^\s*<[^>]*>\s*$/.test(process.env[key] || '')) delete process.env[key];
+  if (isPlaceholder(process.env[key])) delete process.env[key];
 }
 
 const https = require('https');
@@ -37,7 +39,8 @@ const crypto = require('crypto');
 // secrets in a shared file outside the repo. Only the allowlisted ingest
 // secrets are loaded; other secrets in that file are ignored. Does not
 // override existing env vars. Ingest only reads, so the write-capable
-// X_CONSUMER_* / X_ACCESS_* credentials are deliberately not loaded.
+// X_CONSUMER_* / X_ACCESS_* credentials are deliberately not loaded. Neither
+// is GITHUB_TOKEN, which often has write scopes: set it in .env or the shell.
 const KB_ENV_ALLOWED = (key) =>
   key === 'X_BEARER_TOKEN' ||
   key === 'XAI_API_KEY' ||
@@ -61,6 +64,7 @@ const KB_ENV_ALLOWED = (key) =>
           (value.startsWith("'") && value.endsWith("'"))) {
         value = value.slice(1, -1);
       }
+      if (isPlaceholder(value)) continue;
       process.env[key] = value;
     }
   } catch (err) {
