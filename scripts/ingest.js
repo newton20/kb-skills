@@ -16,18 +16,22 @@
  * (README), PDFs (arxiv HTML or pdftotext) and other web pages.
  */
 
-require('dotenv').config();
-
 // kb-init's .env template used to ship placeholders such as
 // `X_BEARER_TOKEN=<your-x-api-bearer-here>`. A placeholder is not a key: if
-// it stayed set, it would be sent to the API (HTTP 401) and would stop
-// KB_ENV_FILE below from supplying the real value, because that loader never
-// overrides a key that is already set. Treat `<...>` values as unset, here
-// and in the shared file.
+// it stayed set, it would be sent to the API (HTTP 401) and would stop a real
+// value from loading, because neither dotenv nor the KB_ENV_FILE loader below
+// overrides a variable that is already set. Treat `<...>` values as unset
+// wherever they come from: the shell (cleared before dotenv runs), .env
+// (cleared after) and the shared file (skipped in the loader).
 const isPlaceholder = (value) => /^\s*<[^>]*>\s*$/.test(value || '');
-for (const key of ['X_BEARER_TOKEN', 'XAI_API_KEY', 'SCRAPECREATORS_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN']) {
-  if (isPlaceholder(process.env[key])) delete process.env[key];
-}
+const clearPlaceholders = () => {
+  for (const key of ['X_BEARER_TOKEN', 'XAI_API_KEY', 'SCRAPECREATORS_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'KB_ENV_FILE']) {
+    if (isPlaceholder(process.env[key])) delete process.env[key];
+  }
+};
+clearPlaceholders();
+require('dotenv').config();
+clearPlaceholders();
 
 const https = require('https');
 const fs = require('fs');
