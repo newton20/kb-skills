@@ -16,7 +16,23 @@
  * (README), PDFs (arxiv HTML or pdftotext) and other web pages.
  */
 
+// kb-init's .env template used to ship placeholders such as
+// `X_BEARER_TOKEN=<your-x-api-bearer-here>`. A placeholder is not a key: if
+// it stayed set, it would be sent to the API (HTTP 401) and would stop a real
+// value from loading, because neither dotenv nor the KB_ENV_FILE loader below
+// overrides a variable that is already set. Treat `<...>` values as unset
+// wherever they come from: the shell (cleared before dotenv runs), .env
+// (cleared after) and the shared file (skipped in the loader).
+const isPlaceholder = (value) => /^\s*<[^>]*>\s*$/.test(value || '');
+const clearPlaceholders = () => {
+  for (const key of ['X_BEARER_TOKEN', 'XAI_API_KEY', 'SCRAPECREATORS_API_KEY', 'GITHUB_TOKEN', 'GH_TOKEN', 'KB_ENV_FILE']) {
+    if (isPlaceholder(process.env[key])) delete process.env[key];
+  }
+};
+clearPlaceholders();
 require('dotenv').config();
+clearPlaceholders();
+
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
@@ -27,7 +43,8 @@ const crypto = require('crypto');
 // secrets in a shared file outside the repo. Only the allowlisted ingest
 // secrets are loaded; other secrets in that file are ignored. Does not
 // override existing env vars. Ingest only reads, so the write-capable
-// X_CONSUMER_* / X_ACCESS_* credentials are deliberately not loaded.
+// X_CONSUMER_* / X_ACCESS_* credentials are deliberately not loaded. Neither
+// is GITHUB_TOKEN, which often has write scopes: set it in .env or the shell.
 const KB_ENV_ALLOWED = (key) =>
   key === 'X_BEARER_TOKEN' ||
   key === 'XAI_API_KEY' ||
@@ -51,6 +68,7 @@ const KB_ENV_ALLOWED = (key) =>
           (value.startsWith("'") && value.endsWith("'"))) {
         value = value.slice(1, -1);
       }
+      if (isPlaceholder(value)) continue;
       process.env[key] = value;
     }
   } catch (err) {
