@@ -25,6 +25,13 @@ const WIKI_DIR = path.join(__dirname, '..', 'wiki');
 const OUTPUTS_DIR = path.join(__dirname, '..', 'outputs');
 const MANIFEST_PATH = path.join(__dirname, '..', 'ingest_manifest.json');
 
+// Everything below matches on \n. A checkout with core.autocrlf=true (common on
+// Windows) has \r\n, which hid the frontmatter, so compiled sources were listed
+// as uncompiled. Convert once here instead of in every pattern.
+function readText(file) {
+  return fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+}
+
 // ── Frontmatter Parser ──────────────────────────────────────
 
 function parseFrontmatter(content) {
@@ -81,7 +88,7 @@ function cmdDelta() {
   const compiled = [];
 
   for (const file of rawFiles) {
-    const content = fs.readFileSync(path.join(RAW_DIR, file), 'utf8');
+    const content = readText(path.join(RAW_DIR, file));
     const fm = parseFrontmatter(content);
     const body = getBodyText(content);
     if (fm.status === 'compiled') {
@@ -119,7 +126,7 @@ function cmdIndex() {
 
   const articles = [];
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const fm = parseFrontmatter(content);
     const body = getBodyText(content);
     // Extract first paragraph as summary
@@ -173,7 +180,7 @@ function cmdIndex() {
   const manifest = loadManifest();
   const rawFiles = fs.readdirSync(RAW_DIR).filter(f => f.endsWith('.md'));
   const uncompiledRaw = rawFiles.filter(f => {
-    const content = fs.readFileSync(path.join(RAW_DIR, f), 'utf8');
+    const content = readText(path.join(RAW_DIR, f));
     return parseFrontmatter(content).status !== 'compiled';
   });
 
@@ -201,7 +208,7 @@ function cmdHealth() {
   // Check for broken internal links
   const existingFiles = new Set(wikiFiles);
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const linkMatches = content.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g);
     for (const match of linkMatches) {
       const target = match[2];
@@ -216,7 +223,7 @@ function cmdHealth() {
 
   // Check for missing sources references
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const fm = parseFrontmatter(content);
     if (fm.sources && Array.isArray(fm.sources)) {
       for (const src of fm.sources) {
@@ -230,7 +237,7 @@ function cmdHealth() {
 
   // Check for articles without sources
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     if (!content.includes('## Sources')) {
       console.log(`  ⚠ No Sources section in ${file}`);
       issues++;
@@ -241,7 +248,7 @@ function cmdHealth() {
   const inboundLinks = {};
   wikiFiles.forEach(f => { inboundLinks[f] = 0; });
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const linkMatches = content.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g);
     for (const match of linkMatches) {
       const target = match[2];
@@ -260,7 +267,7 @@ function cmdHealth() {
   // Check for missing cross-references — articles sharing tags but not linking
   const tagToFiles = {};
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const fm = parseFrontmatter(content);
     const tags = Array.isArray(fm.tags) ? fm.tags : (fm.tags ? [fm.tags] : []);
     tags.forEach(tag => {
@@ -271,7 +278,7 @@ function cmdHealth() {
     if (files.length < 2) continue;
     for (let i = 0; i < files.length; i++) {
       for (let j = i + 1; j < files.length; j++) {
-        const content1 = fs.readFileSync(path.join(WIKI_DIR, files[i]), 'utf8');
+        const content1 = readText(path.join(WIKI_DIR, files[i]));
         if (!content1.includes(files[j])) {
           console.log(`  🔵 Missing cross-reference: ${files[i]} and ${files[j]} share tag '${tag}' but don't link`);
           issues++;
@@ -283,7 +290,7 @@ function cmdHealth() {
   // Check for stale articles — last_compiled older than 30 days
   const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const fm = parseFrontmatter(content);
     if (fm.last_compiled && fm.last_compiled < thirtyDaysAgo && fm.status !== 'reviewed') {
       console.log(`  🟡 Stale article: ${file} — last compiled ${fm.last_compiled}`);
@@ -293,7 +300,7 @@ function cmdHealth() {
 
   // Check for articles without source citations in body text
   for (const file of wikiFiles) {
-    const content = fs.readFileSync(path.join(WIKI_DIR, file), 'utf8');
+    const content = readText(path.join(WIKI_DIR, file));
     const body = getBodyText(content);
     // Count paragraphs vs paragraphs with citations
     const paragraphs = body.split('\n\n').filter(p => p.trim() && !p.startsWith('#') && !p.startsWith('-') && !p.startsWith('|') && !p.startsWith('>') && !p.startsWith('```') && p.trim().length > 100);
@@ -320,7 +327,7 @@ function cmdStatus() {
   const outputFiles = fs.existsSync(OUTPUTS_DIR) ? fs.readdirSync(OUTPUTS_DIR).filter(f => f.endsWith('.md')) : [];
 
   const uncompiled = rawFiles.filter(f => {
-    const content = fs.readFileSync(path.join(RAW_DIR, f), 'utf8');
+    const content = readText(path.join(RAW_DIR, f));
     return parseFrontmatter(content).status !== 'compiled';
   });
 
@@ -361,7 +368,7 @@ function groupCodeResearchByRepo() {
   for (const file of rawFiles) {
     const parsed = parseCodeResearchFilename(file);
     if (!parsed) continue;
-    const content = fs.readFileSync(path.join(RAW_DIR, file), 'utf8');
+    const content = readText(path.join(RAW_DIR, file));
     const fm = parseFrontmatter(content);
     if (!groups.has(parsed.repoName)) groups.set(parsed.repoName, []);
     groups.get(parsed.repoName).push({
